@@ -33,9 +33,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <set>
 #include <chrono>
 #include <thread>
@@ -61,6 +64,23 @@ static void remove_file_quiet(const std::string & path) {
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
+}
+
+static std::string base64_encode_bytes(const uint8_t * data, size_t len) {
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        const uint32_t a = data[i];
+        const uint32_t b = (i + 1 < len) ? data[i + 1] : 0;
+        const uint32_t c = (i + 2 < len) ? data[i + 2] : 0;
+        const uint32_t triple = (a << 16) | (b << 8) | c;
+        out.push_back(kTbl[(triple >> 18) & 0x3F]);
+        out.push_back(kTbl[(triple >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(triple >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[triple & 0x3F] : '=');
+    }
+    return out;
 }
 
 static std::FILE * open_unique_temp_file(const char * prefix, std::string & out_path) {
@@ -303,6 +323,74 @@ struct strata_context_impl {
 
     Slot slot;
 
+    // Serialized engine control/inspect commands executed on the queue thread whenever the slot is idle.
+    struct AdminCmd {
+        std::string cmd;
+        const char * reply_prefix = "";
+        int timeout_ms = 60000;
+        std::string reply;
+        std::string err;
+        bool ok = false;
+        bool done = false;
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+    std::mutex              admin_mu;
+    std::deque<AdminCmd *>  admin_queue;
+
+    void drain_admin_commands(bool abort_only = false) {
+        while (true) {
+            AdminCmd * c = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(admin_mu);
+                if (admin_queue.empty()) break;
+                c = admin_queue.front();
+                admin_queue.pop_front();
+            }
+            if (abort_only || stopping.load() || engine_dead.load() || !engine.alive()) {
+                c->ok = false;
+                c->err = "the engine is not running";
+            } else {
+                c->ok = engine.command(c->cmd, c->reply_prefix, c->reply, c->err, c->timeout_ms);
+            }
+            {
+                std::lock_guard<std::mutex> clk(c->mu);
+                c->done = true;
+            }
+            c->cv.notify_one();
+        }
+    }
+
+    bool run_admin_command(const std::string & cmd, const char * reply_prefix,
+                           std::string & reply, std::string & err, int timeout_ms = 120000) {
+        if (stopping.load() || engine_dead.load() || !engine.alive()) {
+            err = "the engine is not running";
+            return false;
+        }
+        AdminCmd req;
+        req.cmd = cmd;
+        req.reply_prefix = reply_prefix;
+        req.timeout_ms = timeout_ms;
+        {
+            std::lock_guard<std::mutex> lk(admin_mu);
+            admin_queue.push_back(&req);
+        }
+        {
+            server_task wake(SERVER_TASK_TYPE_NEXT_RESPONSE);
+            wake.id = queue_tasks.get_new_id();
+            queue_tasks.post(std::move(wake));
+        }
+        std::unique_lock<std::mutex> lk(req.mu);
+        req.cv.wait(lk, [&]() { return req.done || stopping.load(); });
+        if (!req.done) {
+            err = "server shutting down";
+            return false;
+        }
+        reply = std::move(req.reply);
+        err   = std::move(req.err);
+        return req.ok;
+    }
+
     const char * engine_name() const {
         if (engine_is_hy4) return "strata-hy4";
         if (engine_is_inkling_metal) return "strata-inkling";
@@ -367,6 +455,7 @@ struct strata_context_impl {
     // mirrors update_slots in server-context.cpp: called by the queue after each round of tasks
     void update_slots() {
         if (!slot.active()) {
+            drain_admin_commands(false);
             if (worker && Engine::now_ms() - swap_last_ms.load() >= (int64_t) swap_idle_s * 1000) {
                 swap_down("no picture for " + std::to_string(swap_idle_s) + " s");
             }
@@ -1796,6 +1885,7 @@ void strata_context::start_loop() {
 
 void strata_context::stop_loop() {
     impl->stopping.store(true);
+    impl->drain_admin_commands(true);
     impl->queue_tasks.terminate();
 }
 
@@ -1874,6 +1964,8 @@ void strata_context::init_routes(server_http_context & http) {
             {"chat_template_caps", caps},
             {"build_info", std::string(llama_build_info())},
             {"engine", I->engine_name()},
+            {"control_vector_api", !I->engine_is_poly && !I->engine_is_hy4 && !I->engine_is_ik2 && !I->engine_is_inkling_metal},
+            {"inspect_api", !I->engine_is_poly && !I->engine_is_hy4 && !I->engine_is_ik2 && !I->engine_is_inkling_metal},
         });
         return res;
     };
@@ -1997,17 +2089,291 @@ void strata_context::init_routes(server_http_context & http) {
         return res;
     };
 
-    http.get ("/health",              ex_wrapper(get_health));
-    http.get ("/v1/health",           ex_wrapper(get_health));
-    http.get ("/props",               ex_wrapper(get_props));
-    http.get ("/models",              ex_wrapper(get_models));
-    http.get ("/v1/models",           ex_wrapper(get_models));
-    http.post("/completion",          ex_wrapper(post_completions));
-    http.post("/completions",         ex_wrapper(post_completions));
-    http.post("/v1/completions",      ex_wrapper(post_completions_oai));
-    http.post("/chat/completions",    ex_wrapper(post_chat_completions));
-    http.post("/v1/chat/completions", ex_wrapper(post_chat_completions));
-    http.post("/tokenize",            ex_wrapper(post_tokenize));
-    http.post("/detokenize",          ex_wrapper(post_detokenize));
-    http.post("/apply-template",      ex_wrapper(post_apply_template));
+    // ---- Control vector hot-swap (Tier 1) and diagnostic inspection (Tier 2) ------------------------------------
+    auto resolve_inspect_tokens = [I, parse_chat](const json & body, std::vector<int32_t> & ids, std::string & err) -> bool {
+        ids.clear();
+        if (body.contains("token_ids") && body.at("token_ids").is_array()) {
+            for (const auto & v : body.at("token_ids")) {
+                ids.push_back(v.get<int32_t>());
+            }
+        } else if (body.contains("messages")) {
+            json tmp = body;
+            std::vector<raw_buffer> files;
+            std::vector<std::pair<size_t, size_t>> plain;
+            json data = parse_chat(tmp, files, plain);
+            const std::string prompt = data.at("prompt").get<std::string>();
+            if (!plain.empty()) {
+                ids = I->tokenize_prompt(prompt, plain, files).get_text_tokens();
+            } else {
+                ids = tokenize_mixed(I->vocab, json(prompt), /* add_special */ true, /* parse_special */ true);
+            }
+        } else if (body.contains("prompt")) {
+            const bool add_special   = json_value(body, "add_special", true);
+            const bool parse_special = json_value(body, "parse_special", true);
+            ids = tokenize_mixed(I->vocab, body.at("prompt"), add_special, parse_special);
+        } else {
+            err = "expected one of 'token_ids', 'messages', or 'prompt'";
+            return false;
+        }
+        if (ids.empty()) {
+            err = "prompt tokenized to zero tokens";
+            return false;
+        }
+        if ((long long) ids.size() > I->n_ctx) {
+            err = "prompt length exceeds max_context";
+            return false;
+        }
+        return true;
+    };
+
+    auto join_i32_csv = [](const std::vector<int32_t> & xs) -> std::string {
+        std::string s;
+        s.reserve(xs.size() * 7);
+        for (size_t i = 0; i < xs.size(); ++i) {
+            if (i) s.push_back(',');
+            s += std::to_string(xs[i]);
+        }
+        return s;
+    };
+
+    auto format_spec_field = [](const json & body, const char * key, const char * def) -> std::string {
+        if (!body.contains(key) || body.at(key).is_null()) return def;
+        const json & v = body.at(key);
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_array()) {
+            std::string s;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i) s.push_back(',');
+                s += std::to_string(v[i].get<int64_t>());
+            }
+            return s.empty() ? def : s;
+        }
+        return def;
+    };
+
+    auto post_cvec_load = [I](const server_http_req & req) {
+        auto res = I->create_response();
+        const json body = json::parse(req.body);
+        const std::string path = json_value(body, "path", std::string());
+        if (path.empty()) {
+            res->error(format_error_response("missing required 'path'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const double alpha = body.contains("alpha") && !body.at("alpha").is_null() ? body.at("alpha").get<double>() : -1.0;
+        const std::string clamp = json_value(body, "clamp", std::string("-1"));
+        std::ostringstream cmd;
+        cmd << "CVEC_LOAD " << alpha << " " << clamp << " " << path;
+        std::string reply, err;
+        if (!I->run_admin_command(cmd.str(), "CVEC", reply, err, 60000)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::istringstream iss(reply);
+        std::string tag, status, digest, summary;
+        iss >> tag >> status >> digest >> summary;
+        res->ok(json{{"ok", true}, {"digest", digest}, {"summary", summary}, {"raw", reply}});
+        return res;
+    };
+
+    auto post_cvec_unload = [I](const server_http_req &) {
+        auto res = I->create_response();
+        std::string reply, err;
+        if (!I->run_admin_command("CVEC_CLEAR", "CVEC", reply, err, 60000)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        res->ok(json{{"ok", true}, {"digest", "0"}, {"summary", "none"}});
+        return res;
+    };
+
+    auto get_cvec_status = [I](const server_http_req &) {
+        auto res = I->create_response();
+        std::string reply, err;
+        if (!I->run_admin_command("CVEC_STATUS", "CVEC", reply, err, 30000)) {
+            res->error(format_error_response(err, ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
+        std::istringstream iss(reply);
+        std::string tag, digest, summary;
+        int on = 0;
+        iss >> tag >> on >> digest >> summary;
+        res->ok(json{{"enabled", on != 0}, {"digest", digest}, {"summary", summary}});
+        return res;
+    };
+
+    auto post_inspect_activations = [I, resolve_inspect_tokens, join_i32_csv, format_spec_field](const server_http_req & req) {
+        auto res = I->create_response();
+        const json body = json::parse(req.body);
+        std::vector<int32_t> ids;
+        std::string err;
+        if (!resolve_inspect_tokens(body, ids, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const int apply_cvec = json_value(body, "apply_control_vector", false) ? 1 : 0;
+        const std::string layers_spec = format_spec_field(body, "layers", "all");
+        const std::string pos_spec    = format_spec_field(body, "positions", "-1");
+
+        std::string tmp_path;
+        std::FILE * tf = open_unique_temp_file("unbiased-strata-acts-", tmp_path);
+        if (tf == nullptr) {
+            res->error(format_error_response("cannot create temporary activation file", ERROR_TYPE_SERVER));
+            return res;
+        }
+        std::fclose(tf);
+        struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
+
+        const std::string cmd = "INSPECT_ACTS " + std::to_string(apply_cvec) + " " + layers_spec + " " +
+                                pos_spec + " " + tmp_path + " | " + join_i32_csv(ids);
+        std::string reply;
+        if (!I->run_admin_command(cmd, "INSPECT", reply, err, 300000)) {
+            res->error(format_error_response(err, ERROR_TYPE_SERVER));
+            return res;
+        }
+
+        std::ifstream in(tmp_path, std::ios::binary);
+        char magic[4] = {};
+        uint32_t hdr[5] = {};
+        if (!in.read(magic, 4) || std::memcmp(magic, "SACT", 4) != 0 ||
+            !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+            res->error(format_error_response("malformed SACT file from engine", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const uint32_t n_layers = hdr[1], n_pos = hdr[2], hc = hdr[3], n_embd = hdr[4];
+        std::vector<int32_t> layers(n_layers), positions(n_pos);
+        if (n_layers && !in.read(reinterpret_cast<char *>(layers.data()), (std::streamsize) (n_layers * 4))) {
+            res->error(format_error_response("truncated SACT layers", ERROR_TYPE_SERVER));
+            return res;
+        }
+        if (n_pos && !in.read(reinterpret_cast<char *>(positions.data()), (std::streamsize) (n_pos * 4))) {
+            res->error(format_error_response("truncated SACT positions", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const size_t n_bytes = (size_t) n_layers * (size_t) n_pos * (size_t) hc * (size_t) n_embd * sizeof(float);
+        std::vector<uint8_t> raw(n_bytes);
+        if (n_bytes && !in.read(reinterpret_cast<char *>(raw.data()), (std::streamsize) n_bytes)) {
+            res->error(format_error_response("truncated SACT payload", ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok(json{
+            {"format", "sact_v1"},
+            {"dtype", "float32"},
+            {"n_tokens", ids.size()},
+            {"token_ids", ids},
+            {"layers", layers},
+            {"positions", positions},
+            {"hc", hc},
+            {"n_embd", n_embd},
+            {"shape", json::array({n_layers, n_pos, hc, n_embd})},
+            {"data_b64", base64_encode_bytes(raw.data(), raw.size())},
+        });
+        return res;
+    };
+
+    auto post_inspect_logprobs = [I, resolve_inspect_tokens, join_i32_csv, format_spec_field](const server_http_req & req) {
+        auto res = I->create_response();
+        const json body = json::parse(req.body);
+        std::vector<int32_t> ids;
+        std::string err;
+        if (!resolve_inspect_tokens(body, ids, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const int apply_cvec = json_value(body, "apply_control_vector", true) ? 1 : 0;
+        const int top_k      = json_value(body, "top_k", 64);
+        const std::string pos_spec = format_spec_field(body, "positions", "-1");
+        const std::string tgt_spec = format_spec_field(body, "target_token_ids", "none");
+
+        std::string tmp_path;
+        std::FILE * tf = open_unique_temp_file("unbiased-strata-lps-", tmp_path);
+        if (tf == nullptr) {
+            res->error(format_error_response("cannot create temporary logprobs file", ERROR_TYPE_SERVER));
+            return res;
+        }
+        std::fclose(tf);
+        struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
+
+        const std::string cmd = "INSPECT_LOGPROBS " + std::to_string(apply_cvec) + " " + std::to_string(top_k) + " " +
+                                pos_spec + " " + tgt_spec + " " + tmp_path + " | " + join_i32_csv(ids);
+        std::string reply;
+        if (!I->run_admin_command(cmd, "INSPECT", reply, err, 300000)) {
+            res->error(format_error_response(err, ERROR_TYPE_SERVER));
+            return res;
+        }
+
+        std::ifstream in(tmp_path, std::ios::binary);
+        char magic[4] = {};
+        uint32_t hdr[5] = {};
+        if (!in.read(magic, 4) || std::memcmp(magic, "SLGP", 4) != 0 ||
+            !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+            res->error(format_error_response("malformed SLGP file from engine", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const uint32_t n_pos = hdr[1], eff_k = hdr[2], n_tgt = hdr[3], n_vocab = hdr[4];
+        std::vector<int32_t> target_ids(n_tgt);
+        if (n_tgt && !in.read(reinterpret_cast<char *>(target_ids.data()), (std::streamsize) (n_tgt * 4))) {
+            res->error(format_error_response("truncated SLGP targets", ERROR_TYPE_SERVER));
+            return res;
+        }
+        json pos_arr = json::array();
+        std::vector<int32_t> tids(eff_k);
+        std::vector<float> tlps(eff_k);
+        std::vector<float> tgt_lps(n_tgt);
+        for (uint32_t p = 0; p < n_pos; ++p) {
+            int32_t pos = 0, next_tok = -1;
+            float next_lp = 0.0f, logZ = 0.0f;
+            if (!in.read(reinterpret_cast<char *>(&pos), 4) ||
+                !in.read(reinterpret_cast<char *>(&next_tok), 4) ||
+                !in.read(reinterpret_cast<char *>(&next_lp), 4) ||
+                !in.read(reinterpret_cast<char *>(&logZ), 4)) {
+                res->error(format_error_response("truncated SLGP row header", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (eff_k && (!in.read(reinterpret_cast<char *>(tids.data()), (std::streamsize) (eff_k * 4)) ||
+                          !in.read(reinterpret_cast<char *>(tlps.data()), (std::streamsize) (eff_k * 4)))) {
+                res->error(format_error_response("truncated SLGP top_k", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (n_tgt && !in.read(reinterpret_cast<char *>(tgt_lps.data()), (std::streamsize) (n_tgt * 4))) {
+                res->error(format_error_response("truncated SLGP target_logps", ERROR_TYPE_SERVER));
+                return res;
+            }
+            pos_arr.push_back(json{
+                {"pos", pos},
+                {"next_token_id", next_tok},
+                {"next_token_logprob", next_lp},
+                {"log_z", logZ},
+                {"top_token_ids", tids},
+                {"top_logprobs", tlps},
+                {"target_logprobs", tgt_lps},
+            });
+        }
+        res->ok(json{
+            {"n_tokens", ids.size()},
+            {"n_vocab", n_vocab},
+            {"token_ids", ids},
+            {"target_token_ids", target_ids},
+            {"positions", std::move(pos_arr)},
+        });
+        return res;
+    };
+
+    http.get ("/health",                  ex_wrapper(get_health));
+    http.get ("/v1/health",               ex_wrapper(get_health));
+    http.get ("/props",                   ex_wrapper(get_props));
+    http.get ("/models",                  ex_wrapper(get_models));
+    http.get ("/v1/models",               ex_wrapper(get_models));
+    http.post("/completion",              ex_wrapper(post_completions));
+    http.post("/completions",             ex_wrapper(post_completions));
+    http.post("/v1/completions",          ex_wrapper(post_completions_oai));
+    http.post("/chat/completions",        ex_wrapper(post_chat_completions));
+    http.post("/v1/chat/completions",     ex_wrapper(post_chat_completions));
+    http.post("/tokenize",                ex_wrapper(post_tokenize));
+    http.post("/detokenize",              ex_wrapper(post_detokenize));
+    http.post("/apply-template",          ex_wrapper(post_apply_template));
+    http.post("/v1/control_vector/load",  ex_wrapper(post_cvec_load));
+    http.post("/v1/control_vector/unload",ex_wrapper(post_cvec_unload));
+    http.get ("/v1/control_vector/status",ex_wrapper(get_cvec_status));
+    http.post("/v1/inspect/activations",  ex_wrapper(post_inspect_activations));
+    http.post("/v1/inspect/logprobs",     ex_wrapper(post_inspect_logprobs));
 }

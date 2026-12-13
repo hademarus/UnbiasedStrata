@@ -34,6 +34,8 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/glp_loader.hpp"
+#include "strata/core/inspect_io.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -779,6 +781,7 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    bool cvec_serve = false;               ///< --control-vector-serve: reserve fixed buffers for runtime GLP hot-swap
 };
 
 void usage() {
@@ -929,6 +932,8 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --control-vector-serve  reserve fixed control-vector buffers at startup for runtime GLP v1-v5 hot-swap\n"
+                 "                       over --serve (CVEC_LOAD / CVEC_CLEAR / CVEC_STATUS) without recapturing graphs\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2576,6 +2581,7 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
+        else if (a == "--control-vector-serve") o.cvec_serve = true;
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -3708,9 +3714,37 @@ int main(int argc, char** argv) {
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    if (o.cvec_serve) {
+        std::string ce;
+        if (!strata::kernels::cvec_reserve_serve(g.n_layers, g.n_embd, g.hc, strata::kernels::kCvecMaxRank, ce)) {
+            std::fprintf(stderr, "strata generate: control vector serve reserve: %s\n", ce.c_str());
+            return 2;
+        }
+        cvec_summary = "none";
+    }
     if (!o.cvec_files.empty()) {
         std::string ce;
-        if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
+        bool use_glp = false;
+        if (o.cvec_files.size() == 1 && o.cvec_single < 0) {
+            try {
+                strata::GgufFile probe_f(o.cvec_files[0].first);
+                use_glp = probe_f.get("glp.spec_version") != nullptr || probe_f.get("glp.mode") != nullptr;
+            } catch (...) {}
+        }
+        if (use_glp) {
+            strata::core::GlpLoadOptions gopt;
+            gopt.alpha_override = o.cvec_files[0].second;
+            gopt.first_layer    = o.cvec_first;
+            gopt.last_layer     = o.cvec_last;
+            strata::kernels::CvecV5Payload payload;
+            if (!strata::core::load_glp_file(o.cvec_files[0].first, gopt, g, payload, cvec_summary, cvec_digest, ce) ||
+                !strata::kernels::cvec_upload_v5(payload, ce)) {
+                std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "strata generate: GLP control vector loaded (%s, digest=%016llx)\n",
+                         cvec_summary.c_str(), (unsigned long long) cvec_digest);
+        } else if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
@@ -7811,6 +7845,13 @@ int main(int argc, char** argv) {
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
+        if (o.cvec_serve) {
+            if (std::getenv("STRATA_PREFILL_CPU_SHARE") == nullptr) {
+                std::fprintf(stderr, "strata: --control-vector-serve disables default CPU prefill share for deterministic "
+                                     "inspection (STRATA_PREFILL_CPU_SHARE=auto overrides)\n");
+            }
+            return false;
+        }
         strata::prefill::share_rules::ShareMemory sm;
         strata::core::detail::HostMemory hm;
         if (strata::core::detail::host_available_memory(hm)) {
@@ -11323,6 +11364,313 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            // Runtime GLP v1-v5 control vector hot-swap (requires --control-vector-serve so CUDA graphs stay valid).
+            //   CVEC_LOAD <alpha|-1> <clamp:-1|none|relu> <path>
+            //   CVEC_CLEAR
+            //   CVEC_STATUS
+            if (line == "CVEC_STATUS") {
+                std::printf("CVEC %d %016llx %s\n",
+                            strata::kernels::cvec_enabled() ? 1 : 0,
+                            (unsigned long long) cvec_digest,
+                            cvec_summary.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (line == "CVEC_CLEAR") {
+                if (batch_on()) {
+                    std::printf("ERR CVEC_CLEAR: not while batch slots are decoding\n");
+                } else {
+                    if (!ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    strata::kernels::cvec_clear();
+                    cvec_digest = 0;
+                    cvec_summary = "none";
+                    live_ok = false;
+                    checks.clear();
+                    conversations.clear();
+                    cvec_cached = false;
+                    std::printf("CVEC OK 0 none\n");
+                }
+                std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("CVEC_LOAD ", 0) == 0) {
+                if (batch_on()) {
+                    std::printf("ERR CVEC_LOAD: not while batch slots are decoding\n");
+                } else if (!strata::kernels::cvec().serve_reserved) {
+                    std::printf("ERR CVEC_LOAD: engine was started without --control-vector-serve\n");
+                } else {
+                    if (!ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    std::istringstream iss(line.substr(10));
+                    std::string alpha_s, clamp_s;
+                    iss >> alpha_s >> clamp_s;
+                    std::string rest;
+                    std::getline(iss, rest);
+                    const std::string path = strata::core::glp_detail::trim(rest);
+                    float alpha_ov = -1.0f;
+                    int clamp_ov = -1;
+                    std::string cerr_msg;
+                    if (path.empty() || !strata::core::glp_detail::parse_float_strict(alpha_s, alpha_ov)) {
+                        cerr_msg = "CVEC_LOAD: expected 'CVEC_LOAD <alpha|-1> <-1|none|relu> <path>'";
+                    } else if (clamp_s == "none") {
+                        clamp_ov = strata::kernels::kCvecClampNone;
+                    } else if (clamp_s == "relu") {
+                        clamp_ov = strata::kernels::kCvecClampRelu;
+                    } else if (clamp_s != "-1") {
+                        cerr_msg = "CVEC_LOAD: invalid clamp '" + clamp_s + "' (expected -1, none, or relu)";
+                    }
+                    if (cerr_msg.empty()) {
+                        strata::core::GlpLoadOptions gopt;
+                        gopt.alpha_override = alpha_ov;
+                        gopt.clamp_override = clamp_ov;
+                        strata::kernels::CvecV5Payload payload;
+                        std::string new_sum;
+                        uint64_t new_dig = 0;
+                        if (strata::core::load_glp_file(path, gopt, g, payload, new_sum, new_dig, cerr_msg) &&
+                            strata::kernels::cvec_upload_v5(payload, cerr_msg)) {
+                            cvec_digest = new_dig;
+                            cvec_summary = new_sum;
+                            live_ok = false;
+                            checks.clear();
+                            conversations.clear();
+                            cvec_cached = false;
+                            std::printf("CVEC OK %016llx %s\n", (unsigned long long) cvec_digest, cvec_summary.c_str());
+                        } else {
+                            std::printf("ERR %s\n", cerr_msg.c_str());
+                        }
+                    } else {
+                        std::printf("ERR %s\n", cerr_msg.c_str());
+                    }
+                }
+                std::fflush(stdout);
+                continue;
+            }
+            // Diagnostic activation & logprobs inspection (Tier 2):
+            //   INSPECT_ACTS <cvec:0|1> <layers:all|csv> <positions:all|csv> <out_path> | <token_ids_csv>
+            //   INSPECT_LOGPROBS <cvec:0|1> <top_k> <positions:all|all_tf|csv> <target_ids:none|csv> <out_path> | <token_ids_csv>
+            if (line.rfind("INSPECT_ACTS ", 0) == 0 || line.rfind("INSPECT_LOGPROBS ", 0) == 0) {
+                const bool is_acts = line.rfind("INSPECT_ACTS ", 0) == 0;
+                std::string ierr;
+                if (batch_on()) {
+                    ierr = "INSPECT: not while batch slots are decoding";
+                } else if (!stages.empty()) {
+                    ierr = "INSPECT: not supported with --layer-split";
+                } else if (!ver.wait_commit(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                } else {
+                    const size_t bar = line.find(" | ");
+                    if (bar == std::string::npos) {
+                        ierr = "INSPECT: missing ' | <token_ids_csv>' separator";
+                    } else {
+                        const std::string head_s = line.substr(is_acts ? 13 : 17, bar - (is_acts ? 13 : 17));
+                        const std::string ids_s  = strata::core::glp_detail::trim(line.substr(bar + 3));
+                        std::vector<int64_t> ids;
+                        if (!strata::core::parse_int_csv(ids_s, ids, ierr) || ids.empty()) {
+                            if (ierr.empty()) ierr = "INSPECT: empty token id list";
+                        } else if ((int64_t) ids.size() > o.max_context) {
+                            ierr = "INSPECT: prompt length exceeds --max-context";
+                        } else {
+                            const int64_t seq_n = (int64_t) ids.size();
+                            const bool prev_cvec_on = strata::kernels::cvec_enabled();
+                            auto restore_cvec = [&]() {
+                                if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(prev_cvec_on);
+                            };
+                            auto inspect_lend = [&](int64_t n_tok, std::string& e) -> bool {
+                                if (pf_parts.empty()) return true;
+                                bool any = false;
+                                for (PfPart& p : pf_parts) {
+                                    if (p.first < 0) continue;
+                                    int64_t want_p = equal_chunk(n_tok, o.prefill_chunk);
+                                    if (want_p <= 0) want_p = std::min<int64_t>(256, o.prefill_chunk);
+                                    int64_t need_p = part_slots(p, want_p);
+                                    while ((need_p <= 0 || need_p + 128 > p.cache->slots()) && want_p > 256) {
+                                        want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                        need_p = part_slots(p, want_p);
+                                    }
+                                    if (need_p <= 0 || need_p + 128 > p.cache->slots()) {
+                                        e = "INSPECT: prefill buffers do not fit borrowable expert cache slots";
+                                        return false;
+                                    }
+                                    const strata::core::OnDevice on(p.dev);
+                                    const int32_t first = (int32_t) (p.cache->slots() - need_p);
+                                    if (want_p != p.sp->chunk() || first != p.first_now) {
+                                        if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
+                                        p.first_now = first;
+                                    }
+                                    for (int64_t l = p.lb; l < p.le; ++l) {
+                                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                            const size_t idx = (size_t) (l * g.n_expert + ex);
+                                            if (host_res[idx] >= first) {
+                                                p.lent.emplace_back((int32_t) idx, host_res[idx]);
+                                                host_res[idx] = strata::core::kNotResident;
+                                                any = true;
+                                            }
+                                        }
+                                    }
+                                    p.lent_chunk = want_p;
+                                }
+                                if (any) res_upload();
+                                return true;
+                            };
+                            auto inspect_refill = [&](std::string& e) -> bool {
+                                if (pf_parts.empty()) return true;
+                                bool any = false;
+                                for (PfPart& p : pf_parts) {
+                                    if (p.lent.empty()) continue;
+                                    any = true;
+                                    const strata::core::OnDevice on(p.dev);
+                                    for (const auto& [idx, slot_id] : p.lent) {
+                                        const uint8_t* b = srcp->blob_stable(idx / g.n_expert, idx % g.n_expert);
+                                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(idx / g.n_expert);
+                                        if (b == nullptr || !p.cache->fill_slot_queued(slot_id, b, e, nb)) return false;
+                                        srcp->note_async_read(b, nullptr);
+                                        host_res[(size_t) idx] = slot_id;
+                                    }
+                                    if (!p.cache->sync_queued(e)) return false;
+#if defined(_WIN32)
+                                    for (const auto& [idx, slot_id] : p.lent) {
+                                        (void) slot_id;
+                                        srcp->release(idx / g.n_expert, idx % g.n_expert);
+                                    }
+#endif
+                                    p.lent.clear();
+                                    p.lent_chunk = 0;
+                                }
+                                if (any) res_upload();
+                                return true;
+                            };
+                            if (is_acts) {
+                                std::istringstream iss(head_s);
+                                int cvec_flag = 0;
+                                std::string layers_s, pos_s, out_path;
+                                iss >> cvec_flag >> layers_s >> pos_s;
+                                std::getline(iss, out_path);
+                                out_path = strata::core::glp_detail::trim(out_path);
+                                std::vector<int32_t> req_layers, req_pos;
+                                if (out_path.empty()) {
+                                    ierr = "INSPECT_ACTS: missing out_path";
+                                } else if (strata::core::resolve_layers(layers_s, g.n_layers, req_layers, ierr) &&
+                                           strata::core::resolve_positions(pos_s, seq_n, req_pos, ierr) &&
+                                           inspect_lend(seq_n, ierr)) {
+                                    if (strata::kernels::cvec().loaded()) {
+                                        strata::kernels::cvec_set_enabled(cvec_flag != 0 && strata::kernels::cvec().active());
+                                    }
+                                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                                    cudaStreamSynchronize(main_stream);
+                                    live_ok = false;
+                                    checks.clear();
+
+                                    const size_t D = (size_t) g.hc * (size_t) g.n_embd;
+                                    std::vector<int32_t> layer_slot((size_t) g.n_layers, -1);
+                                    for (size_t li = 0; li < req_layers.size(); ++li) layer_slot[(size_t) req_layers[li]] = (int32_t) li;
+                                    std::vector<float> buf(req_layers.size() * req_pos.size() * D, 0.0f);
+
+                                    auto saved_on_chunk = std::move(sp.on_chunk);
+                                    sp.on_chunk = nullptr;
+                                    sp.on_layer_post = [&](int64_t l, const float* R_rows, int64_t T, int64_t p0, void* cs) {
+                                        if (l < 0 || l >= g.n_layers) return;
+                                        const int32_t ls = layer_slot[(size_t) l];
+                                        if (ls < 0) return;
+                                        for (size_t pi = 0; pi < req_pos.size(); ++pi) {
+                                            const int64_t p = req_pos[pi];
+                                            if (p < p0 || p >= p0 + T) continue;
+                                            const float* src = R_rows + (size_t) (p - p0) * D;
+                                            float* dst = buf.data() + ((size_t) ls * req_pos.size() + pi) * D;
+                                            cudaMemcpyAsync(dst, src, D * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) cs);
+                                        }
+                                    };
+                                    const bool ok = sp.run(ids.data(), seq_n, 0, ierr);
+                                    cudaStreamSynchronize(main_stream);
+                                    sp.on_layer_post = nullptr;
+                                    sp.on_chunk = std::move(saved_on_chunk);
+                                    restore_cvec();
+                                    std::string rerr;
+                                    if (!inspect_refill(rerr) && ierr.empty()) ierr = rerr;
+
+                                    if (ok && ierr.empty() && strata::core::write_sact_file(
+                                                  out_path, req_layers, req_pos, (uint32_t) g.hc, (uint32_t) g.n_embd, buf, ierr)) {
+                                        std::printf("INSPECT OK %zu %zu %lld %lld\n",
+                                                    req_layers.size(), req_pos.size(),
+                                                    (long long) g.hc, (long long) g.n_embd);
+                                    }
+                                }
+                            } else {
+                                std::istringstream iss(head_s);
+                                int cvec_flag = 0, top_k = 64;
+                                std::string pos_s, tgt_s, out_path;
+                                iss >> cvec_flag >> top_k >> pos_s >> tgt_s;
+                                std::getline(iss, out_path);
+                                out_path = strata::core::glp_detail::trim(out_path);
+                                std::vector<int32_t> req_pos;
+                                std::vector<int64_t> tgt_raw;
+                                if (out_path.empty()) {
+                                    ierr = "INSPECT_LOGPROBS: missing out_path";
+                                } else if (strata::core::resolve_positions(pos_s, seq_n, req_pos, ierr) &&
+                                           strata::core::parse_int_csv(tgt_s, tgt_raw, ierr) &&
+                                           inspect_lend(seq_n, ierr)) {
+                                    std::vector<int32_t> tgt_ids;
+                                    tgt_ids.reserve(tgt_raw.size());
+                                    for (int64_t tid : tgt_raw) tgt_ids.push_back((int32_t) tid);
+
+                                    if (strata::kernels::cvec().loaded()) {
+                                        strata::kernels::cvec_set_enabled(cvec_flag != 0 && strata::kernels::cvec().active());
+                                    }
+                                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                                    cudaStreamSynchronize(main_stream);
+                                    live_ok = false;
+                                    checks.clear();
+
+                                    const size_t D = (size_t) g.hc * (size_t) g.n_embd;
+                                    std::vector<float> logits_h((size_t) n_vocab);
+                                    std::vector<strata::core::InspectLogprobPos> rows(req_pos.size());
+                                    auto saved_on_chunk = std::move(sp.on_chunk);
+                                    sp.on_layer_post = nullptr;
+                                    sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& cerr_out) -> bool {
+                                        for (size_t pi = 0; pi < req_pos.size(); ++pi) {
+                                            const int64_t p = req_pos[pi];
+                                            if (p < p0 || p >= p0 + T) continue;
+                                            if (cudaMemcpyAsync(ss.block.R, R_rows + (size_t) (p - p0) * D,
+                                                                D * sizeof(float), cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess) {
+                                                cerr_out = "INSPECT_LOGPROBS: device copy failed";
+                                                return false;
+                                            }
+                                            if (!run_head(main_cs)) {
+                                                cerr_out = err.empty() ? "INSPECT_LOGPROBS: lm_head failed" : err;
+                                                return false;
+                                            }
+                                            if (cudaMemcpyAsync(logits_h.data(), d_logits, (size_t) n_vocab * sizeof(float),
+                                                                cudaMemcpyDeviceToHost, main_stream) != cudaSuccess ||
+                                                cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                                                cerr_out = "INSPECT_LOGPROBS: logits copy failed";
+                                                return false;
+                                            }
+                                            const int32_t next_tok = (p + 1 < seq_n) ? (int32_t) ids[(size_t) (p + 1)] : -1;
+                                            strata::core::compute_logprobs_row(
+                                                logits_h.data(), n_vocab, (int32_t) p, next_tok, top_k, tgt_ids, rows[pi]);
+                                        }
+                                        return true;
+                                    };
+                                    const bool ok = sp.run(ids.data(), seq_n, 0, ierr);
+                                    cudaStreamSynchronize(main_stream);
+                                    sp.on_chunk = std::move(saved_on_chunk);
+                                    restore_cvec();
+                                    std::string rerr;
+                                    if (!inspect_refill(rerr) && ierr.empty()) ierr = rerr;
+
+                                    const uint32_t eff_k = (uint32_t) std::max(0, std::min<int>(top_k, (int) n_vocab));
+                                    if (ok && ierr.empty() && strata::core::write_slgp_file(
+                                                  out_path, eff_k, (uint32_t) n_vocab, tgt_ids, rows, ierr)) {
+                                        std::printf("INSPECT OK %zu %u %zu\n", rows.size(), eff_k, tgt_ids.size());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!ierr.empty()) std::printf("ERR %s\n", ierr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
@@ -11850,7 +12198,7 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            const bool want_cvec = strata::kernels::cvec().active() ? (req_cvec != 0) : false;
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
