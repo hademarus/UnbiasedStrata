@@ -11457,7 +11457,12 @@ int main(int argc, char** argv) {
                 } else if (!ver.wait_commit(err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
+                } else if (!adapt_tick(true)) {
+                    std::printf("ERR an adaptive refill failed\n");
+                    return 1;
                 } else {
+                    stop_req.store(false);   // a STOP left over from a prior request is stale
+                    err.clear();
                     const size_t bar = line.find(" | ");
                     if (bar == std::string::npos) {
                         ierr = "INSPECT: missing ' | <token_ids_csv>' separator";
