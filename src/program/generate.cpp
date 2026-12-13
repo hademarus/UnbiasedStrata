@@ -11384,10 +11384,17 @@ int main(int argc, char** argv) {
                     strata::kernels::cvec_clear();
                     cvec_digest = 0;
                     cvec_summary = "none";
+                    config_fp.reset();
                     live_ok = false;
                     checks.clear();
                     conversations.clear();
                     cvec_cached = false;
+                    for (BSlot& s : bs) {
+                        s.cached = false;
+                        s.partial = false;
+                        s.ids.clear();
+                        s.checks.clear();
+                    }
                     std::printf("CVEC OK 0 none\n");
                 }
                 std::fflush(stdout);
@@ -11429,10 +11436,17 @@ int main(int argc, char** argv) {
                             strata::kernels::cvec_upload_v5(payload, cerr_msg)) {
                             cvec_digest = new_dig;
                             cvec_summary = new_sum;
+                            config_fp.reset();
                             live_ok = false;
                             checks.clear();
                             conversations.clear();
                             cvec_cached = false;
+                            for (BSlot& s : bs) {
+                                s.cached = false;
+                                s.partial = false;
+                                s.ids.clear();
+                                s.checks.clear();
+                            }
                             std::printf("CVEC OK %016llx %s\n", (unsigned long long) cvec_digest, cvec_summary.c_str());
                         } else {
                             std::printf("ERR %s\n", cerr_msg.c_str());
@@ -11554,9 +11568,31 @@ int main(int argc, char** argv) {
                                 std::vector<int32_t> req_layers, req_pos;
                                 if (out_path.empty()) {
                                     ierr = "INSPECT_ACTS: missing out_path";
+                                } else if (!kvg_ensure(seq_n + 64, adapt_quiesce)) {
+                                    ierr = "INSPECT_ACTS: elastic K/V grow failed";
                                 } else if (strata::core::resolve_layers(layers_s, g.n_layers, req_layers, ierr) &&
                                            strata::core::resolve_positions(pos_s, seq_n, req_pos, ierr) &&
                                            inspect_lend(seq_n, ierr)) {
+                                    auto saved_on_chunk = std::move(sp.on_chunk);
+                                    std::string rerr;
+                                    struct InspectActsGuard {
+                                        decltype(sp)& sp_ref;
+                                        decltype(saved_on_chunk)& saved_ref;
+                                        decltype(restore_cvec)& restore_ref;
+                                        decltype(inspect_refill)& refill_ref;
+                                        std::string& rerr_ref;
+                                        bool released = false;
+                                        void release() {
+                                            if (released) return;
+                                            released = true;
+                                            sp_ref.on_layer_post = nullptr;
+                                            sp_ref.on_chunk = std::move(saved_ref);
+                                            restore_ref();
+                                            refill_ref(rerr_ref);
+                                        }
+                                        ~InspectActsGuard() { release(); }
+                                    } guard{sp, saved_on_chunk, restore_cvec, inspect_refill, rerr};
+
                                     if (strata::kernels::cvec().loaded()) {
                                         strata::kernels::cvec_set_enabled(cvec_flag != 0 && strata::kernels::cvec().active());
                                     }
@@ -11570,7 +11606,6 @@ int main(int argc, char** argv) {
                                     for (size_t li = 0; li < req_layers.size(); ++li) layer_slot[(size_t) req_layers[li]] = (int32_t) li;
                                     std::vector<float> buf(req_layers.size() * req_pos.size() * D, 0.0f);
 
-                                    auto saved_on_chunk = std::move(sp.on_chunk);
                                     sp.on_chunk = nullptr;
                                     sp.on_layer_post = [&](int64_t l, const float* R_rows, int64_t T, int64_t p0, void* cs) {
                                         if (l < 0 || l >= g.n_layers) return;
@@ -11586,11 +11621,8 @@ int main(int argc, char** argv) {
                                     };
                                     const bool ok = sp.run(ids.data(), seq_n, 0, ierr);
                                     cudaStreamSynchronize(main_stream);
-                                    sp.on_layer_post = nullptr;
-                                    sp.on_chunk = std::move(saved_on_chunk);
-                                    restore_cvec();
-                                    std::string rerr;
-                                    if (!inspect_refill(rerr) && ierr.empty()) ierr = rerr;
+                                    guard.release();
+                                    if (!rerr.empty() && ierr.empty()) ierr = rerr;
 
                                     if (ok && ierr.empty() && strata::core::write_sact_file(
                                                   out_path, req_layers, req_pos, (uint32_t) g.hc, (uint32_t) g.n_embd, buf, ierr)) {
@@ -11610,9 +11642,31 @@ int main(int argc, char** argv) {
                                 std::vector<int64_t> tgt_raw;
                                 if (out_path.empty()) {
                                     ierr = "INSPECT_LOGPROBS: missing out_path";
+                                } else if (!kvg_ensure(seq_n + 64, adapt_quiesce)) {
+                                    ierr = "INSPECT_LOGPROBS: elastic K/V grow failed";
                                 } else if (strata::core::resolve_positions(pos_s, seq_n, req_pos, ierr) &&
                                            strata::core::parse_int_csv(tgt_s, tgt_raw, ierr) &&
                                            inspect_lend(seq_n, ierr)) {
+                                    auto saved_on_chunk = std::move(sp.on_chunk);
+                                    std::string rerr;
+                                    struct InspectLpGuard {
+                                        decltype(sp)& sp_ref;
+                                        decltype(saved_on_chunk)& saved_ref;
+                                        decltype(restore_cvec)& restore_ref;
+                                        decltype(inspect_refill)& refill_ref;
+                                        std::string& rerr_ref;
+                                        bool released = false;
+                                        void release() {
+                                            if (released) return;
+                                            released = true;
+                                            sp_ref.on_layer_post = nullptr;
+                                            sp_ref.on_chunk = std::move(saved_ref);
+                                            restore_ref();
+                                            refill_ref(rerr_ref);
+                                        }
+                                        ~InspectLpGuard() { release(); }
+                                    } guard{sp, saved_on_chunk, restore_cvec, inspect_refill, rerr};
+
                                     std::vector<int32_t> tgt_ids;
                                     tgt_ids.reserve(tgt_raw.size());
                                     for (int64_t tid : tgt_raw) tgt_ids.push_back((int32_t) tid);
@@ -11628,7 +11682,6 @@ int main(int argc, char** argv) {
                                     const size_t D = (size_t) g.hc * (size_t) g.n_embd;
                                     std::vector<float> logits_h((size_t) n_vocab);
                                     std::vector<strata::core::InspectLogprobPos> rows(req_pos.size());
-                                    auto saved_on_chunk = std::move(sp.on_chunk);
                                     sp.on_layer_post = nullptr;
                                     sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& cerr_out) -> bool {
                                         for (size_t pi = 0; pi < req_pos.size(); ++pi) {
@@ -11657,10 +11710,8 @@ int main(int argc, char** argv) {
                                     };
                                     const bool ok = sp.run(ids.data(), seq_n, 0, ierr);
                                     cudaStreamSynchronize(main_stream);
-                                    sp.on_chunk = std::move(saved_on_chunk);
-                                    restore_cvec();
-                                    std::string rerr;
-                                    if (!inspect_refill(rerr) && ierr.empty()) ierr = rerr;
+                                    guard.release();
+                                    if (!rerr.empty() && ierr.empty()) ierr = rerr;
 
                                     const uint32_t eff_k = (uint32_t) std::max(0, std::min<int>(top_k, (int) n_vocab));
                                     if (ok && ierr.empty() && strata::core::write_slgp_file(

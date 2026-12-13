@@ -83,6 +83,31 @@ static std::string base64_encode_bytes(const uint8_t * data, size_t len) {
     return out;
 }
 
+static bool base64_decode_bytes(const std::string & in, std::vector<uint8_t> & out) {
+    out.clear();
+    out.reserve((in.size() / 4) * 3);
+    int val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') break;
+        int d = -1;
+        if (c >= 'A' && c <= 'Z') d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+') d = 62;
+        else if (c == '/') d = 63;
+        else return false;
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((uint8_t) ((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return true;
+}
+
 static std::FILE * open_unique_temp_file(const char * prefix, std::string & out_path) {
 #ifdef _WIN32
     static std::atomic<uint64_t> seq{0};
@@ -335,16 +360,16 @@ struct strata_context_impl {
         std::mutex mu;
         std::condition_variable cv;
     };
-    std::mutex              admin_mu;
-    std::deque<AdminCmd *>  admin_queue;
+    std::mutex                             admin_mu;
+    std::deque<std::shared_ptr<AdminCmd>>  admin_queue;
 
     void drain_admin_commands(bool abort_only = false) {
         while (true) {
-            AdminCmd * c = nullptr;
+            std::shared_ptr<AdminCmd> c;
             {
                 std::lock_guard<std::mutex> lk(admin_mu);
                 if (admin_queue.empty()) break;
-                c = admin_queue.front();
+                c = std::move(admin_queue.front());
                 admin_queue.pop_front();
             }
             if (abort_only || stopping.load() || engine_dead.load() || !engine.alive()) {
@@ -367,28 +392,32 @@ struct strata_context_impl {
             err = "the engine is not running";
             return false;
         }
-        AdminCmd req;
-        req.cmd = cmd;
-        req.reply_prefix = reply_prefix;
-        req.timeout_ms = timeout_ms;
+        auto req = std::make_shared<AdminCmd>();
+        req->cmd = cmd;
+        req->reply_prefix = reply_prefix;
+        req->timeout_ms = timeout_ms;
         {
             std::lock_guard<std::mutex> lk(admin_mu);
-            admin_queue.push_back(&req);
+            if (stopping.load()) {
+                err = "server shutting down";
+                return false;
+            }
+            admin_queue.push_back(req);
         }
         {
             server_task wake(SERVER_TASK_TYPE_NEXT_RESPONSE);
             wake.id = queue_tasks.get_new_id();
             queue_tasks.post(std::move(wake));
         }
-        std::unique_lock<std::mutex> lk(req.mu);
-        req.cv.wait(lk, [&]() { return req.done || stopping.load(); });
-        if (!req.done) {
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&]() { return req->done || stopping.load(); });
+        if (!req->done) {
             err = "server shutting down";
             return false;
         }
-        reply = std::move(req.reply);
-        err   = std::move(req.err);
-        return req.ok;
+        reply = std::move(req->reply);
+        err   = std::move(req->err);
+        return req->ok;
     }
 
     const char * engine_name() const {
@@ -1885,8 +1914,8 @@ void strata_context::start_loop() {
 
 void strata_context::stop_loop() {
     impl->stopping.store(true);
-    impl->drain_admin_commands(true);
     impl->queue_tasks.terminate();
+    impl->drain_admin_commands(true);
 }
 
 void strata_context::terminate() {
@@ -1954,6 +1983,12 @@ void strata_context::init_routes(server_http_context & http) {
         for (const auto & kv : I->chat_caps) {
             caps[kv.first] = kv.second;
         }
+        std::string kv_quant = "fp16";
+        for (size_t i = 0; i < I->engine_args.size(); ++i) {
+            if (I->engine_args[i] == "--kv" && i + 1 < I->engine_args.size()) {
+                kv_quant = I->engine_args[i + 1];
+            }
+        }
         res->ok(json {
             {"default_generation_settings", {{"n_ctx", I->n_ctx}}},
             {"total_slots", 1},
@@ -1964,6 +1999,7 @@ void strata_context::init_routes(server_http_context & http) {
             {"chat_template_caps", caps},
             {"build_info", std::string(llama_build_info())},
             {"engine", I->engine_name()},
+            {"kv_cache_quant", kv_quant},
             {"control_vector_api", !I->engine_is_poly && !I->engine_is_hy4 && !I->engine_is_ik2 && !I->engine_is_inkling_metal},
             {"inspect_api", !I->engine_is_poly && !I->engine_is_hy4 && !I->engine_is_ik2 && !I->engine_is_inkling_metal},
         });
@@ -2154,9 +2190,37 @@ void strata_context::init_routes(server_http_context & http) {
     auto post_cvec_load = [I](const server_http_req & req) {
         auto res = I->create_response();
         const json body = json::parse(req.body);
-        const std::string path = json_value(body, "path", std::string());
+        std::string path = json_value(body, "path", std::string());
+        const std::string glp_b64 = json_value(body, "glp_base64", std::string());
+        std::string tmp_path;
+        struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup;
+
+        if (!glp_b64.empty()) {
+            std::vector<uint8_t> raw_glp;
+            if (!base64_decode_bytes(glp_b64, raw_glp) || raw_glp.empty()) {
+                res->error(format_error_response("invalid 'glp_base64' payload", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::FILE * tf = open_unique_temp_file("unbiased-strata-cvec-", tmp_path);
+            if (tf == nullptr) {
+                res->error(format_error_response("cannot create temporary control vector file", ERROR_TYPE_SERVER));
+                return res;
+            }
+            const size_t wrote = std::fwrite(raw_glp.data(), 1, raw_glp.size(), tf);
+            std::fclose(tf);
+            cleanup.p = tmp_path;
+            if (wrote != raw_glp.size()) {
+                res->error(format_error_response("failed writing temporary control vector file", ERROR_TYPE_SERVER));
+                return res;
+            }
+            path = tmp_path;
+        }
         if (path.empty()) {
-            res->error(format_error_response("missing required 'path'", ERROR_TYPE_INVALID_REQUEST));
+            res->error(format_error_response("missing required 'path' or 'glp_base64'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (path.find('\n') != std::string::npos || path.find('\r') != std::string::npos) {
+            res->error(format_error_response("control vector path must not contain newlines", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
         const double alpha = body.contains("alpha") && !body.at("alpha").is_null() ? body.at("alpha").get<double>() : -1.0;
