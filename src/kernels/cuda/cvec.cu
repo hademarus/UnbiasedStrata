@@ -137,6 +137,23 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     return out;
 }
 
+__device__ __forceinline__ double block_reduce_sum_f64(double val, double* smem) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) val += __shfl_xor_sync(0xffffffffu, val, o);
+    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = val;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        double p = threadIdx.x < (THREADS / 32) ? smem[threadIdx.x] : 0.0;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+        if (threadIdx.x == 0) smem[0] = p;
+    }
+    __syncthreads();
+    const double out = smem[0];
+    __syncthreads();
+    return out;
+}
+
 __device__ __forceinline__ float apply_clamp(float c, float tau_v, int clamp_mode) {
     return clamp_mode == kCvecClampRelu ? fmaxf(0.0f, c - tau_v) : c;
 }
@@ -200,6 +217,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     if (write) __syncthreads();
 
     __shared__ float smem[THREADS / 32];
+    __shared__ double smem_d[THREADS / 32];
     const int mode = cfg->mode;
     const int clamp_mode = cfg->clamp;
     const int sconv = cfg->stream_conv;
@@ -243,15 +261,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     float coef[kCvecMaxRank];
 
     if (sconv == kCvecStreamConcat) {
-        float norm_before_sq = 0.0f;
-        if (preserve_norm) {
-            float nb = 0.0f;
-            for (int idx = threadIdx.x; idx < D; idx += THREADS) {
-                const float v = r[idx];
-                nb = fmaf(v, v, nb);
-            }
-            norm_before_sq = block_reduce_sum(nb, smem);
-        }
+        bool any_fired = false;
         for (int j = 0; j < rank; ++j) {
             const float sj = s_row[j];
             if (sj == 0.0f) {
@@ -264,25 +274,35 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                 dot = fmaf(r[idx], w_j[idx], dot);
             }
             dot = block_reduce_sum(dot, smem);
-            coef[j] = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
+            const float cj = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
+            coef[j] = cj;
+            if (cj != 0.0f) any_fired = true;
         }
-        float norm_after_sq = 0.0f;
+        if (!any_fired) return;
+
+        double norm_before_sq = 0.0;
+        double norm_after_sq = 0.0;
         for (int idx = threadIdx.x; idx < D; idx += THREADS) {
-            float acc = r[idx];
+            const float before = r[idx];
+            if (preserve_norm) norm_before_sq += (double) before * (double) before;
+            float acc = before;
             for (int j = 0; j < rank; ++j) {
                 if (coef[j] != 0.0f) {
                     acc = fmaf(-coef[j], dir[(row_base + j) * (int64_t) width_stride + idx], acc);
                 }
             }
             r[idx] = acc;
-            if (preserve_norm) norm_after_sq = fmaf(acc, acc, norm_after_sq);
+            if (preserve_norm) norm_after_sq += (double) acc * (double) acc;
         }
         if (preserve_norm) {
-            norm_after_sq = block_reduce_sum(norm_after_sq, smem);
-            if (norm_before_sq > 1e-12f && norm_after_sq > 1e-12f) {
-                const float scale = sqrtf(norm_before_sq / norm_after_sq);
-                for (int idx = threadIdx.x; idx < D; idx += THREADS) {
-                    r[idx] *= scale;
+            norm_before_sq = block_reduce_sum_f64(norm_before_sq, smem_d);
+            norm_after_sq = block_reduce_sum_f64(norm_after_sq, smem_d);
+            if (norm_before_sq > 1e-12 && norm_after_sq > 1e-12) {
+                const float scale = (float) sqrt(norm_before_sq / norm_after_sq);
+                if (isfinite(scale) && scale > 0.0f) {
+                    for (int idx = threadIdx.x; idx < D; idx += THREADS) {
+                        r[idx] *= scale;
+                    }
                 }
             }
         }
@@ -291,6 +311,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
 
     if (sconv == kCvecStreamMean) {
         const float inv_hc = 1.0f / (float) hc;
+        bool any_fired = false;
         for (int j = 0; j < rank; ++j) {
             const float sj = s_row[j];
             if (sj == 0.0f) {
@@ -307,8 +328,12 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                 dot = fmaf(mean_v * inv_hc, w_j[d], dot);
             }
             dot = block_reduce_sum(dot, smem);
-            coef[j] = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
+            const float cj = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
+            coef[j] = cj;
+            if (cj != 0.0f) any_fired = true;
         }
+        if (!any_fired) return;
+
         if (!preserve_norm) {
             for (int d = threadIdx.x; d < n; d += THREADS) {
                 float delta = 0.0f;
@@ -326,11 +351,11 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
         } else {
             for (int c = 0; c < hc; ++c) {
                 float* rc = r + (int64_t) c * n;
-                float nb = 0.0f;
-                float na = 0.0f;
+                double nb = 0.0;
+                double na = 0.0;
                 for (int d = threadIdx.x; d < n; d += THREADS) {
                     const float before = rc[d];
-                    nb = fmaf(before, before, nb);
+                    nb += (double) before * (double) before;
                     float delta = 0.0f;
                     for (int j = 0; j < rank; ++j) {
                         if (coef[j] != 0.0f) {
@@ -339,14 +364,16 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                     }
                     const float after = before - delta;
                     rc[d] = after;
-                    na = fmaf(after, after, na);
+                    na += (double) after * (double) after;
                 }
-                const float nb_sq = block_reduce_sum(nb, smem);
-                const float na_sq = block_reduce_sum(na, smem);
-                if (nb_sq > 1e-12f && na_sq > 1e-12f) {
-                    const float scale = sqrtf(nb_sq / na_sq);
-                    for (int d = threadIdx.x; d < n; d += THREADS) {
-                        rc[d] *= scale;
+                const double nb_sq = block_reduce_sum_f64(nb, smem_d);
+                const double na_sq = block_reduce_sum_f64(na, smem_d);
+                if (nb_sq > 1e-12 && na_sq > 1e-12) {
+                    const float scale = (float) sqrt(nb_sq / na_sq);
+                    if (isfinite(scale) && scale > 0.0f) {
+                        for (int d = threadIdx.x; d < n; d += THREADS) {
+                            rc[d] *= scale;
+                        }
                     }
                 }
             }
@@ -358,15 +385,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     const int c_end = (sconv == kCvecStreamSingle) ? 1 : hc;
     for (int c = 0; c < c_end; ++c) {
         float* rc = r + (int64_t) c * n;
-        float norm_before_sq = 0.0f;
-        if (preserve_norm) {
-            float nb = 0.0f;
-            for (int d = threadIdx.x; d < n; d += THREADS) {
-                const float v = rc[d];
-                nb = fmaf(v, v, nb);
-            }
-            norm_before_sq = block_reduce_sum(nb, smem);
-        }
+        bool any_fired = false;
         for (int j = 0; j < rank; ++j) {
             const float sj = s_row[j];
             if (sj == 0.0f) {
@@ -379,25 +398,35 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                 dot = fmaf(rc[d], w_j[d], dot);
             }
             dot = block_reduce_sum(dot, smem);
-            coef[j] = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
+            const float cj = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
+            coef[j] = cj;
+            if (cj != 0.0f) any_fired = true;
         }
-        float norm_after_sq = 0.0f;
+        if (!any_fired) continue;
+
+        double norm_before_sq = 0.0;
+        double norm_after_sq = 0.0;
         for (int d = threadIdx.x; d < n; d += THREADS) {
-            float acc = rc[d];
+            const float before = rc[d];
+            if (preserve_norm) norm_before_sq += (double) before * (double) before;
+            float acc = before;
             for (int j = 0; j < rank; ++j) {
                 if (coef[j] != 0.0f) {
                     acc = fmaf(-coef[j], dir[(row_base + j) * (int64_t) width_stride + d], acc);
                 }
             }
             rc[d] = acc;
-            if (preserve_norm) norm_after_sq = fmaf(acc, acc, norm_after_sq);
+            if (preserve_norm) norm_after_sq += (double) acc * (double) acc;
         }
         if (preserve_norm) {
-            norm_after_sq = block_reduce_sum(norm_after_sq, smem);
-            if (norm_before_sq > 1e-12f && norm_after_sq > 1e-12f) {
-                const float scale = sqrtf(norm_before_sq / norm_after_sq);
-                for (int d = threadIdx.x; d < n; d += THREADS) {
-                    rc[d] *= scale;
+            norm_before_sq = block_reduce_sum_f64(norm_before_sq, smem_d);
+            norm_after_sq = block_reduce_sum_f64(norm_after_sq, smem_d);
+            if (norm_before_sq > 1e-12 && norm_after_sq > 1e-12) {
+                const float scale = (float) sqrt(norm_before_sq / norm_after_sq);
+                if (isfinite(scale) && scale > 0.0f) {
+                    for (int d = threadIdx.x; d < n; d += THREADS) {
+                        rc[d] *= scale;
+                    }
                 }
             }
         }
