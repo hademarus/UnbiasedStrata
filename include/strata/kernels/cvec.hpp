@@ -35,24 +35,33 @@ enum CvecStreamConv : int {
     kCvecStreamConcat    = 3,
 };
 
+enum CvecApplyScope : int {
+    kCvecScopeAll        = 0,
+    kCvecScopeDecodeOnly = 1,
+};
+
 struct CvecConfig {
-    int on          = 0;                   ///< 0 = bypass (stock), 1 = active
-    int mode        = 0;                   ///< 0 = project, 1 = add
-    int clamp       = kCvecClampNone;      ///< 0 = none, 1 = relu
-    int stream_conv = kCvecStreamPerStream;///< 0 = single, 1 = mean, 2 = per_stream, 3 = concat
-    int rank        = 0;                   ///< active rank (1..max_rank)
+    int on            = 0;                   ///< 0 = bypass (stock), 1 = active
+    int mode          = 0;                   ///< 0 = project, 1 = add
+    int clamp         = kCvecClampNone;      ///< 0 = none, 1 = relu
+    int stream_conv   = kCvecStreamPerStream;///< 0 = single, 1 = mean, 2 = per_stream, 3 = concat
+    int rank          = 0;                   ///< active rank (1..max_rank)
+    int preserve_norm = 0;                   ///< 0 = off, 1 = restore pre-projection L2 norm
+    int apply_scope   = kCvecScopeAll;       ///< 0 = all tokens, 1 = decode_only (T == 1)
 };
 
 struct CvecV5Payload {
-    int64_t n_layers = 0;
-    int64_t n_embd   = 0;
-    int64_t hc       = 0;
-    int mode         = 0;
-    int clamp        = kCvecClampNone;
-    int stream_conv  = kCvecStreamPerStream;
-    int rank         = 1;
-    int first        = 1;
-    int last         = -1;
+    int64_t n_layers  = 0;
+    int64_t n_embd    = 0;
+    int64_t hc        = 0;
+    int mode          = 0;
+    int clamp         = kCvecClampNone;
+    int stream_conv   = kCvecStreamPerStream;
+    int rank          = 1;
+    int preserve_norm = 0;
+    int apply_scope   = kCvecScopeAll;
+    int first         = 1;
+    int last          = -1;
     // Strided layout:
     //   dir, probe: [n_layers, rank, width] where width = (stream_conv == concat ? hc * n_embd : n_embd)
     //   scale, bias, tau: [n_layers, rank]
@@ -75,6 +84,8 @@ struct Cvec {
     int stream_conv    = kCvecStreamPerStream;
     int rank           = 0;
     int max_rank       = 1;
+    int preserve_norm  = 0;
+    int apply_scope    = kCvecScopeAll;
     int first          = 0;
     int last           = -1;
     int64_t n_layers   = 0;
@@ -94,7 +105,8 @@ struct Cvec {
     /// True only for simple legacy rank-1 per-stream symmetric/additive vectors that can use gr_write_cvec_norm_rs.
     bool is_simple_fuseable() const {
         return loaded() && !serve_reserved && rank == 1 && clamp == kCvecClampNone &&
-               stream_conv == kCvecStreamPerStream && !has_probe && !has_bias && width_stride == n_embd;
+               stream_conv == kCvecStreamPerStream && !has_probe && !has_bias &&
+               preserve_norm == 0 && apply_scope == kCvecScopeAll && width_stride == n_embd;
     }
     std::vector<bool> steered;    ///< host copy of layers hooked in graphs
 };
@@ -129,7 +141,8 @@ bool cvec_tables(const float** dir, const float** s, const int** on);
 
 /// Apply layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n_embd).
 /// With `write`, applies the pending FFN write `R += bo * 2 sigmoid(inj / hc)` first.
+/// Set `is_prefill = true` when called from prompt prefill so `apply_scope == decode_only` skips prefill cleanly.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
-                int64_t inj_ld, bool write, void* stream);
+                int64_t inj_ld, bool write, void* stream, bool is_prefill = false);
 
 }  // namespace strata::kernels

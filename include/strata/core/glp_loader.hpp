@@ -295,6 +295,10 @@ inline bool load_glp_file(const std::string& path,
         const strata::MetaValue* mv_ortho = f.get("glp.orthonormal");
         const strata::MetaValue* mv_csha  = f.get("glp.content_sha256");
         const strata::MetaValue* mv_psha  = f.get("glp.probe_sha256");
+        const strata::MetaValue* mv_pnorm = f.get("controlvector.preserve_norm");
+        if (mv_pnorm == nullptr) mv_pnorm = f.get("glp.preserve_norm");
+        const strata::MetaValue* mv_scope = f.get("controlvector.apply_scope");
+        if (mv_scope == nullptr) mv_scope = f.get("glp.apply_scope");
 
         const int spec_ver = mv_ver ? (int) mv_ver->u : 1;
         if (spec_ver < 1 || spec_ver > 4) {
@@ -489,16 +493,31 @@ inline bool load_glp_file(const std::string& path,
             return false;
         }
 
-        // Verify glp.content_sha256 and glp.probe_sha256 over raw little-endian F32 bytes prior to normalization
+        // Verify glp.content_sha256 (v4 unified direction.*+probe.* or legacy direction.* only)
         if (mv_csha != nullptr && !mv_csha->s.empty()) {
-            glp_detail::Sha256 sha;
+            glp_detail::Sha256 sha_dirs;
             for (const auto& [_, ti] : dirs) {
-                sha.update(f.tensor_data(*ti), (size_t) ti->elements() * sizeof(float));
+                sha_dirs.update(f.tensor_data(*ti), (size_t) ti->elements() * sizeof(float));
             }
-            const std::string got = sha.hex();
-            if (got != mv_csha->s) {
+            const std::string got_dirs = sha_dirs.hex();
+            std::string got_unified = got_dirs;
+            if (has_probes) {
+                glp_detail::Sha256 sha_u;
+                for (const auto& [_, ti] : dirs) {
+                    sha_u.update(f.tensor_data(*ti), (size_t) ti->elements() * sizeof(float));
+                }
+                for (const auto& [_, ti] : probes) {
+                    sha_u.update(f.tensor_data(*ti), (size_t) ti->elements() * sizeof(float));
+                }
+                got_unified = sha_u.hex();
+            }
+            const bool sha_ok = (got_unified == mv_csha->s) ||
+                                (spec_ver < 4 && got_dirs == mv_csha->s) ||
+                                (!has_probes && got_dirs == mv_csha->s) ||
+                                (has_probes && mv_psha != nullptr && got_dirs == mv_csha->s);
+            if (!sha_ok) {
                 err = path + ": glp.content_sha256 mismatch (declared " + mv_csha->s.substr(0, 16) +
-                      " != computed " + got.substr(0, 16) + ")";
+                      " != computed " + got_unified.substr(0, 16) + ")";
                 return false;
             }
         }
@@ -590,17 +609,39 @@ inline bool load_glp_file(const std::string& path,
             }
         }
 
+        int preserve_norm = 0;
+        if (mv_pnorm != nullptr) {
+            if (mv_pnorm->type == strata::MetaType::BOOL) {
+                preserve_norm = mv_pnorm->u != 0 ? 1 : 0;
+            } else {
+                preserve_norm = mv_pnorm->num() != 0.0 ? 1 : 0;
+            }
+        }
+        int apply_scope = strata::kernels::kCvecScopeAll;
+        if (mv_scope != nullptr && !mv_scope->s.empty()) {
+            if (mv_scope->s == "all") {
+                apply_scope = strata::kernels::kCvecScopeAll;
+            } else if (mv_scope->s == "decode_only") {
+                apply_scope = strata::kernels::kCvecScopeDecodeOnly;
+            } else {
+                err = path + ": unrecognized apply_scope '" + mv_scope->s + "'";
+                return false;
+            }
+        }
+
         // Build CvecV5Payload
         const int64_t L = g.n_layers;
         const size_t W = (size_t) expected_width;
         out = strata::kernels::CvecV5Payload{};
-        out.n_layers    = L;
-        out.n_embd      = g.n_embd;
-        out.hc          = g.hc;
-        out.mode        = mode;
-        out.clamp       = clamp;
-        out.stream_conv = stream_conv;
-        out.rank        = rank;
+        out.n_layers      = L;
+        out.n_embd        = g.n_embd;
+        out.hc            = g.hc;
+        out.mode          = mode;
+        out.clamp         = clamp;
+        out.stream_conv   = stream_conv;
+        out.rank          = rank;
+        out.preserve_norm = preserve_norm;
+        out.apply_scope   = apply_scope;
         out.first       = (opt.first_layer > 0) ? opt.first_layer : *layers.begin();
         out.last        = (opt.last_layer > 0 && opt.last_layer < L) ? opt.last_layer : *layers.rbegin();
         out.dir.assign((size_t) L * (size_t) rank * W, 0.0f);
@@ -720,13 +761,15 @@ inline bool load_glp_file(const std::string& path,
                          max_probe_norm, path.c_str());
         }
 
-        // Full runtime operator digest (GLP v5 Conformance Item 16)
+        // Full runtime operator digest (GLP v4 Conformance Item 16)
         SessionIdentityBuilder b(0x474C5035ull); // "GLP5"
         b.i64("spec_version", spec_ver);
         b.i64("mode", mode);
         b.i64("clamp", clamp);
         b.i64("stream_conv", stream_conv);
         b.i64("rank", rank);
+        b.i64("preserve_norm", preserve_norm);
+        b.i64("apply_scope", apply_scope);
         b.bytes("dir", out.dir.data(), out.dir.size() * sizeof(float));
         if (!out.probe.empty()) b.bytes("probe", out.probe.data(), out.probe.size() * sizeof(float));
         b.bytes("scale", out.scale.data(), out.scale.size() * sizeof(float));
@@ -740,6 +783,8 @@ inline bool load_glp_file(const std::string& path,
                   ":" + (clamp == strata::kernels::kCvecClampRelu ? "relu" : "none") +
                   ":" + kScNames[stream_conv] +
                   (has_probes ? ":oblique" : "") +
+                  (preserve_norm ? ":pn" : "") +
+                  (apply_scope == strata::kernels::kCvecScopeDecodeOnly ? ":decode_only" : "") +
                   ":r" + std::to_string(rank) +
                   ":" + std::to_string(out.first) + "-" + std::to_string(out.last);
         return true;

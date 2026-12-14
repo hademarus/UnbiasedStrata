@@ -218,6 +218,93 @@ int main() {
         check(same, "add is h + d in every stream (bitwise)");
     }
 
+    // ---- 5. GLP v4 concat + oblique + relu + preserve_norm + decode_only
+    std::printf("glp v4 preserve_norm & decode_only\n");
+    {
+        k::CvecV5Payload p;
+        p.n_layers      = L;
+        p.n_embd        = N;
+        p.hc            = HC;
+        p.mode          = 0;
+        p.clamp         = k::kCvecClampRelu;
+        p.stream_conv   = k::kCvecStreamConcat;
+        p.rank          = 1;
+        p.preserve_norm = 1;
+        p.apply_scope   = k::kCvecScopeDecodeOnly;
+        p.first         = 4;
+        p.last          = 44;
+        p.dir.assign((size_t) (L * D), 0.0f);
+        p.probe.assign((size_t) (L * D), 0.0f);
+        p.scale.assign((size_t) L, 0.0f);
+        p.bias.assign((size_t) L, 0.0f);
+        p.tau.assign((size_t) L, 0.0f);
+
+        // Unit direction v and oblique biorthogonal probe w = v + 0.5 u (u perp v => w.v = 1)
+        std::vector<double> v(D), u(D);
+        double vn2 = 0.0;
+        for (int64_t j = 0; j < D; ++j) { v[j] = nd(rng); vn2 += v[j] * v[j]; }
+        const double vn = std::sqrt(vn2);
+        for (int64_t j = 0; j < D; ++j) v[j] /= vn;
+        double uv = 0.0;
+        for (int64_t j = 0; j < D; ++j) { u[j] = nd(rng); uv += u[j] * v[j]; }
+        double un2 = 0.0;
+        for (int64_t j = 0; j < D; ++j) { u[j] -= uv * v[j]; un2 += u[j] * u[j]; }
+        const double un = std::sqrt(un2);
+        for (int64_t j = 0; j < D; ++j) {
+            p.dir[(size_t) (kLayer * D + j)]   = (float) v[j];
+            p.probe[(size_t) (kLayer * D + j)] = (float) (v[j] + 0.5 * u[j] / un);
+        }
+        p.scale[(size_t) kLayer] = 1.25f;
+        p.bias[(size_t) kLayer]  = -2.0f; // ensure w.h - b > 0 on tokens so ReLU fires
+
+        if (!k::cvec_upload_v5(p, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+
+        // decode_only + is_prefill=true must leave R bitwise unchanged
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr, /*is_prefill*/ true);
+        ck(cudaDeviceSynchronize(), "decode_only prefill skip");
+        check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0,
+              "decode_only skips prefill tokens (bitwise unchanged)");
+
+        // decode_only + is_prefill=false applies oblique ReLU + restores exact L2 norm per token
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr, /*is_prefill*/ false);
+        ck(cudaDeviceSynchronize(), "decode_only decode apply + preserve_norm");
+        const auto got = down(dR, R.size());
+        double worst_err = 0.0, worst_norm_err = 0.0;
+        int fired = 0;
+        for (int64_t t = 0; t < T; ++t) {
+            const float* h = R.data() + t * D;
+            const float* g = got.data() + t * D;
+            const float* vd = p.dir.data() + kLayer * D;
+            const float* wd = p.probe.data() + kLayer * D;
+            double nb2 = 0.0, na2 = 0.0, dot = 0.0;
+            for (int64_t j = 0; j < D; ++j) {
+                nb2 += (double) h[j] * h[j];
+                na2 += (double) g[j] * g[j];
+                dot += (double) h[j] * wd[j];
+            }
+            const double c = std::fmax(0.0, dot - (double) p.bias[(size_t) kLayer]) * (double) p.scale[(size_t) kLayer];
+            if (c > 0.0) ++fired;
+            std::vector<double> ref(D);
+            double r2 = 0.0;
+            for (int64_t j = 0; j < D; ++j) {
+                ref[j] = (double) h[j] - c * (double) vd[j];
+                r2 += ref[j] * ref[j];
+            }
+            const double sc = std::sqrt(nb2 / r2);
+            for (int64_t j = 0; j < D; ++j) {
+                worst_err = std::fmax(worst_err, std::fabs((double) g[j] - ref[j] * sc));
+            }
+            worst_norm_err = std::fmax(worst_norm_err, std::fabs(std::sqrt(na2) - std::sqrt(nb2)) / std::sqrt(nb2));
+        }
+        std::printf("    fired=%d/%lld, max |err| %.3g, max rel norm err %.3g\n",
+                    fired, (long long) T, worst_err, worst_norm_err);
+        check(fired > 0, "oblique ReLU fired on test tokens");
+        check(worst_err < 1e-3, "concat oblique ReLU + preserve_norm matches host reference");
+        check(worst_norm_err < 1e-5, "preserve_norm restores pre-projection L2 norm");
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

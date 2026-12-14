@@ -161,7 +161,8 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                                int64_t bo_ld,
                                const float* __restrict__ inj,
                                int64_t inj_ld,
-                               int write) {
+                               int write,
+                               int is_prefill) {
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld;
 
@@ -179,10 +180,11 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
         }
     }
 
-    // Step 2: uniform bypass check.
+    // Step 2: uniform bypass & apply_scope check.
     const int on = cfg->on;
     const int rank = cfg->rank;
     if (on == 0 || rank <= 0) return;
+    if (cfg->apply_scope == kCvecScopeDecodeOnly && is_prefill != 0) return;
 
     const int64_t row_base = layer * max_rank;
     const float* s_row = s_tbl + row_base;
@@ -201,6 +203,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     const int mode = cfg->mode;
     const int clamp_mode = cfg->clamp;
     const int sconv = cfg->stream_conv;
+    const int preserve_norm = cfg->preserve_norm;
     const float* b_row = bias_tbl + row_base;
     const float* tau_row = tau_tbl + row_base;
     const int D = hc * n;
@@ -240,6 +243,15 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     float coef[kCvecMaxRank];
 
     if (sconv == kCvecStreamConcat) {
+        float norm_before_sq = 0.0f;
+        if (preserve_norm) {
+            float nb = 0.0f;
+            for (int idx = threadIdx.x; idx < D; idx += THREADS) {
+                const float v = r[idx];
+                nb = fmaf(v, v, nb);
+            }
+            norm_before_sq = block_reduce_sum(nb, smem);
+        }
         for (int j = 0; j < rank; ++j) {
             const float sj = s_row[j];
             if (sj == 0.0f) {
@@ -254,6 +266,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
             dot = block_reduce_sum(dot, smem);
             coef[j] = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
         }
+        float norm_after_sq = 0.0f;
         for (int idx = threadIdx.x; idx < D; idx += THREADS) {
             float acc = r[idx];
             for (int j = 0; j < rank; ++j) {
@@ -262,6 +275,16 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                 }
             }
             r[idx] = acc;
+            if (preserve_norm) norm_after_sq = fmaf(acc, acc, norm_after_sq);
+        }
+        if (preserve_norm) {
+            norm_after_sq = block_reduce_sum(norm_after_sq, smem);
+            if (norm_before_sq > 1e-12f && norm_after_sq > 1e-12f) {
+                const float scale = sqrtf(norm_before_sq / norm_after_sq);
+                for (int idx = threadIdx.x; idx < D; idx += THREADS) {
+                    r[idx] *= scale;
+                }
+            }
         }
         return;
     }
@@ -286,16 +309,45 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
             dot = block_reduce_sum(dot, smem);
             coef[j] = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
         }
-        for (int d = threadIdx.x; d < n; d += THREADS) {
-            float delta = 0.0f;
-            for (int j = 0; j < rank; ++j) {
-                if (coef[j] != 0.0f) {
-                    delta = fmaf(coef[j], dir[(row_base + j) * (int64_t) width_stride + d], delta);
+        if (!preserve_norm) {
+            for (int d = threadIdx.x; d < n; d += THREADS) {
+                float delta = 0.0f;
+                for (int j = 0; j < rank; ++j) {
+                    if (coef[j] != 0.0f) {
+                        delta = fmaf(coef[j], dir[(row_base + j) * (int64_t) width_stride + d], delta);
+                    }
+                }
+                if (delta != 0.0f) {
+                    for (int c = 0; c < hc; ++c) {
+                        r[(int64_t) c * n + d] -= delta;
+                    }
                 }
             }
-            if (delta != 0.0f) {
-                for (int c = 0; c < hc; ++c) {
-                    r[(int64_t) c * n + d] -= delta;
+        } else {
+            for (int c = 0; c < hc; ++c) {
+                float* rc = r + (int64_t) c * n;
+                float nb = 0.0f;
+                float na = 0.0f;
+                for (int d = threadIdx.x; d < n; d += THREADS) {
+                    const float before = rc[d];
+                    nb = fmaf(before, before, nb);
+                    float delta = 0.0f;
+                    for (int j = 0; j < rank; ++j) {
+                        if (coef[j] != 0.0f) {
+                            delta = fmaf(coef[j], dir[(row_base + j) * (int64_t) width_stride + d], delta);
+                        }
+                    }
+                    const float after = before - delta;
+                    rc[d] = after;
+                    na = fmaf(after, after, na);
+                }
+                const float nb_sq = block_reduce_sum(nb, smem);
+                const float na_sq = block_reduce_sum(na, smem);
+                if (nb_sq > 1e-12f && na_sq > 1e-12f) {
+                    const float scale = sqrtf(nb_sq / na_sq);
+                    for (int d = threadIdx.x; d < n; d += THREADS) {
+                        rc[d] *= scale;
+                    }
                 }
             }
         }
@@ -306,6 +358,15 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     const int c_end = (sconv == kCvecStreamSingle) ? 1 : hc;
     for (int c = 0; c < c_end; ++c) {
         float* rc = r + (int64_t) c * n;
+        float norm_before_sq = 0.0f;
+        if (preserve_norm) {
+            float nb = 0.0f;
+            for (int d = threadIdx.x; d < n; d += THREADS) {
+                const float v = rc[d];
+                nb = fmaf(v, v, nb);
+            }
+            norm_before_sq = block_reduce_sum(nb, smem);
+        }
         for (int j = 0; j < rank; ++j) {
             const float sj = s_row[j];
             if (sj == 0.0f) {
@@ -320,6 +381,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
             dot = block_reduce_sum(dot, smem);
             coef[j] = apply_clamp(dot - b_row[j], tau_row[j], clamp_mode) * sj;
         }
+        float norm_after_sq = 0.0f;
         for (int d = threadIdx.x; d < n; d += THREADS) {
             float acc = rc[d];
             for (int j = 0; j < rank; ++j) {
@@ -328,6 +390,16 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                 }
             }
             rc[d] = acc;
+            if (preserve_norm) norm_after_sq = fmaf(acc, acc, norm_after_sq);
+        }
+        if (preserve_norm) {
+            norm_after_sq = block_reduce_sum(norm_after_sq, smem);
+            if (norm_before_sq > 1e-12f && norm_after_sq > 1e-12f) {
+                const float scale = sqrtf(norm_before_sq / norm_after_sq);
+                for (int d = threadIdx.x; d < n; d += THREADS) {
+                    rc[d] *= scale;
+                }
+            }
         }
     }
 }
@@ -459,20 +531,24 @@ bool cvec_upload_v5(const CvecV5Payload& p, std::string& err) {
     }
 
     g_on_host = true;
-    g_cfg_host.on          = 1;
-    g_cfg_host.mode        = p.mode;
-    g_cfg_host.clamp       = p.clamp;
-    g_cfg_host.stream_conv = p.stream_conv;
-    g_cfg_host.rank        = p.rank;
+    g_cfg_host.on            = 1;
+    g_cfg_host.mode          = p.mode;
+    g_cfg_host.clamp         = p.clamp;
+    g_cfg_host.stream_conv   = p.stream_conv;
+    g_cfg_host.rank          = p.rank;
+    g_cfg_host.preserve_norm = p.preserve_norm;
+    g_cfg_host.apply_scope   = p.apply_scope;
 
     if (!sync_all_allocated_devices(err)) return false;
 
     refresh_public_view();
-    g_cvec.mode         = p.mode;
-    g_cvec.clamp        = p.clamp;
-    g_cvec.stream_conv  = p.stream_conv;
-    g_cvec.rank         = p.rank;
-    g_cvec.max_rank     = max_rank;
+    g_cvec.mode          = p.mode;
+    g_cvec.clamp         = p.clamp;
+    g_cvec.stream_conv   = p.stream_conv;
+    g_cvec.rank          = p.rank;
+    g_cvec.max_rank      = max_rank;
+    g_cvec.preserve_norm = p.preserve_norm;
+    g_cvec.apply_scope   = p.apply_scope;
     g_cvec.n_layers     = p.n_layers;
     g_cvec.n_embd       = p.n_embd;
     g_cvec.hc           = p.hc;
@@ -500,11 +576,15 @@ void cvec_clear() {
     std::fill(g_bias_host.begin(), g_bias_host.end(), 0.0f);
     std::fill(g_tau_host.begin(), g_tau_host.end(), 0.0f);
     g_on_host = false;
-    g_cfg_host.on   = 0;
-    g_cfg_host.rank = 0;
-    g_cvec.rank     = 0;
-    g_cvec.has_probe = false;
-    g_cvec.has_bias  = false;
+    g_cfg_host.on            = 0;
+    g_cfg_host.rank          = 0;
+    g_cfg_host.preserve_norm = 0;
+    g_cfg_host.apply_scope   = kCvecScopeAll;
+    g_cvec.rank              = 0;
+    g_cvec.preserve_norm     = 0;
+    g_cvec.apply_scope       = kCvecScopeAll;
+    g_cvec.has_probe         = false;
+    g_cvec.has_bias          = false;
     std::string ignored;
     sync_all_allocated_devices(ignored);
 }
@@ -569,7 +649,7 @@ bool cvec_tables(const float** dir, const float** s, const int** on) {
 }
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
-                int64_t inj_ld, bool write, void* stream) {
+                int64_t inj_ld, bool write, void* stream, bool is_prefill) {
     if (!g_cvec.loaded() || T < 1) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr || t.cfg == nullptr) {
@@ -578,7 +658,7 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const dim3 grid(1u, (unsigned) T);
     cvec_v5_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
         R, t.dir, t.probe, t.s, t.bias, t.tau, t.cfg, layer, g_cvec.max_rank, (int) g_cvec.width_stride,
-        (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld, inj, inj_ld, write ? 1 : 0);
+        (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld, inj, inj_ld, write ? 1 : 0, is_prefill ? 1 : 0);
     if (cudaPeekAtLastError() != cudaSuccess) {
         throw std::runtime_error("cvec_apply: launch failed");
     }
