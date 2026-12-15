@@ -181,6 +181,8 @@ int main(int argc, char ** argv) {
     long picture_cache = 64; // --picture-cache N: encoded pictures kept for the turns that resend them
     std::string swap_worker, swap_vocab; // --mmproj-swap: the GPU encoder in a worker, in VRAM the expert cache lends
     long swap_mib = 1280, swap_idle = 120;
+    std::vector<std::pair<std::string, std::string>> startup_cvecs;
+    std::string default_cvec;
     llama_argv.push_back(argv[0]);
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -216,6 +218,22 @@ int main(int argc, char ** argv) {
             if (i + 1 >= argc) { usage(); return 2; }
             picture_cache = std::strtol(argv[++i], nullptr, 10);
             if (picture_cache < 0) { usage(); return 2; }
+            continue;
+        }
+        if (a == "--control-vector") {
+            if (i + 1 >= argc) { usage(); return 2; }
+            const std::string spec = argv[++i];
+            const size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                std::fprintf(stderr, "unbiased-strata: --control-vector must be NAME=PATH, got '%s'\n", spec.c_str());
+                return 2;
+            }
+            startup_cvecs.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
+            continue;
+        }
+        if (a == "--default-control-vector") {
+            if (i + 1 >= argc) { usage(); return 2; }
+            default_cvec = argv[++i];
             continue;
         }
         llama_argv.push_back(argv[i]);
@@ -283,6 +301,12 @@ int main(int argc, char ** argv) {
             return 2;
         }
         ctx_server.set_mmproj_swap(swap_worker, swap_vocab, (int) swap_mib, (int) swap_idle);
+    }
+    for (const auto & kv : startup_cvecs) {
+        ctx_server.add_startup_control_vector(kv.first, kv.second);
+    }
+    if (!default_cvec.empty()) {
+        ctx_server.set_default_control_vector(default_cvec);
     }
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {

@@ -36,6 +36,9 @@ struct strata_context {
     void set_picture_cache(size_t entries, size_t bytes);
     // --mmproj-swap: the GPU encoder (a worker process) only while pictures arrive, in VRAM the expert cache gives up
     void set_mmproj_swap(const std::string & worker_exe, const std::string & vocab_gguf, int mib, int idle_s);
+    // --control-vector NAME=PATH (repeatable) and optional --default-control-vector NAME (Hademarus Tier 1 §1.1/§1.4)
+    void add_startup_control_vector(const std::string & name, const std::string & path);
+    void set_default_control_vector(const std::string & name);
 
     // Stop the task loop and wake pending HTTP readers before joining the HTTP thread.
     void start_loop();

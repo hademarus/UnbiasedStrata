@@ -33,15 +33,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <set>
 #include <chrono>
 #include <thread>
+#include <unordered_map>
 #include <atomic>
 #include <deque>
 #include <map>
@@ -106,6 +110,272 @@ static bool base64_decode_bytes(const std::string & in, std::vector<uint8_t> & o
         }
     }
     return true;
+}
+
+// Self-contained FIPS 180-4 SHA-256 (for chat_template_sha256, quant_sha256, and fallback content_sha256).
+static std::string sha256_hex(const void * data, size_t len) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+    auto compress = [&](const uint8_t blk[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t) blk[4 * i] << 24) | ((uint32_t) blk[4 * i + 1] << 16) |
+                   ((uint32_t) blk[4 * i + 2] << 8) | (uint32_t) blk[4 * i + 3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+    const uint8_t * ptr = reinterpret_cast<const uint8_t *>(data);
+    uint8_t buf[64] = {};
+    size_t blen = 0;
+    const uint64_t total_bits = (uint64_t) len * 8ull;
+    size_t rem = len;
+    while (rem > 0) {
+        const size_t take = std::min(rem, 64 - blen);
+        std::memcpy(buf + blen, ptr, take);
+        blen += take;
+        ptr += take;
+        rem -= take;
+        if (blen == 64) {
+            compress(buf);
+            blen = 0;
+        }
+    }
+    buf[blen++] = 0x80u;
+    if (blen > 56) {
+        std::memset(buf + blen, 0, 64 - blen);
+        compress(buf);
+        blen = 0;
+    }
+    std::memset(buf + blen, 0, 56 - blen);
+    for (int i = 0; i < 8; ++i) buf[56 + i] = (uint8_t) (total_bits >> (56 - 8 * i));
+    compress(buf);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            out[(size_t) (i * 8 + j)] = kHex[(h[i] >> (28 - 4 * j)) & 0xFu];
+        }
+    }
+    return out;
+}
+
+struct RegisteredCvec {
+    std::string name;
+    std::string file_path;
+    bool owned_file = false;
+    std::string layout = "glp";
+    std::string mode = "project";
+    int spec_version = 4;
+    int rank = 1;
+    std::string hook_point = "residual_stream_post_layer";
+    double alpha_default = 1.0;
+    std::vector<int> layers;
+    std::string content_sha256;
+    std::string runtime_digest;
+    std::vector<std::string> provenance_warnings;
+};
+
+struct CvecRequestRef {
+    std::string name;
+    std::string file_path;
+    bool has_alpha = false;
+    double alpha = -1.0;
+    std::string cache_key; // canonical key ("name@digest" or "name:alpha@digest")
+};
+
+static bool parse_model_alias(const std::string & model, std::string & base_out,
+                              std::string & alias_out, bool & has_alias, std::string & err) {
+    has_alias = false;
+    base_out = model;
+    alias_out.clear();
+    const size_t at = model.find('@');
+    if (at == std::string::npos) return true;
+    if (at == 0 || at + 1 >= model.size() || model.find('@', at + 1) != std::string::npos) {
+        err = "invalid model alias syntax '" + model + "'; expected <model_id>@<preset>";
+        return false;
+    }
+    base_out = model.substr(0, at);
+    alias_out = model.substr(at + 1);
+    has_alias = true;
+    return true;
+}
+
+static bool split_cvec_spec(const std::string & spec, std::string & name_out,
+                            double & alpha_out, bool & has_alpha, std::string & err) {
+    has_alpha = false;
+    alpha_out = -1.0;
+    const size_t col = spec.find(':');
+    if (col == std::string::npos) {
+        name_out = spec;
+        return !name_out.empty();
+    }
+    if (col == 0 || col + 1 >= spec.size() || spec.find(':', col + 1) != std::string::npos) {
+        err = "invalid control_vector syntax '" + spec + "'; expected NAME or NAME:ALPHA";
+        return false;
+    }
+    name_out = spec.substr(0, col);
+    const std::string astr = spec.substr(col + 1);
+    char * end = nullptr;
+    const double val = std::strtod(astr.c_str(), &end);
+    if (end == nullptr || *end != '\0' || !std::isfinite(val)) {
+        err = "invalid alpha override in control_vector '" + spec + "'";
+        return false;
+    }
+    has_alpha = true;
+    alpha_out = val;
+    return true;
+}
+
+static void inspect_gguf_cvec_metadata(const std::string & path, RegisteredCvec & out) {
+    gguf_context_ptr ctx(gguf_init_from_file(path.c_str(), {true, nullptr}));
+    if (!ctx) return;
+    auto get_str = [&](const char * key, const std::string & def) -> std::string {
+        const int64_t id = gguf_find_key(ctx.get(), key);
+        if (id >= 0 && gguf_get_kv_type(ctx.get(), id) == GGUF_TYPE_STRING) {
+            const char * s = gguf_get_val_str(ctx.get(), id);
+            return s ? std::string(s) : def;
+        }
+        return def;
+    };
+    auto get_int = [&](const char * key, int def) -> int {
+        const int64_t id = gguf_find_key(ctx.get(), key);
+        if (id < 0) return def;
+        switch (gguf_get_kv_type(ctx.get(), id)) {
+            case GGUF_TYPE_UINT32: return (int) gguf_get_val_u32(ctx.get(), id);
+            case GGUF_TYPE_INT32:  return (int) gguf_get_val_i32(ctx.get(), id);
+            case GGUF_TYPE_UINT64: return (int) gguf_get_val_u64(ctx.get(), id);
+            case GGUF_TYPE_INT64:  return (int) gguf_get_val_i64(ctx.get(), id);
+            default: return def;
+        }
+    };
+    auto get_num = [&](const char * key, double def) -> double {
+        const int64_t id = gguf_find_key(ctx.get(), key);
+        if (id < 0) return def;
+        switch (gguf_get_kv_type(ctx.get(), id)) {
+            case GGUF_TYPE_FLOAT32: return (double) gguf_get_val_f32(ctx.get(), id);
+            case GGUF_TYPE_FLOAT64: return gguf_get_val_f64(ctx.get(), id);
+            case GGUF_TYPE_INT32:   return (double) gguf_get_val_i32(ctx.get(), id);
+            case GGUF_TYPE_UINT32:  return (double) gguf_get_val_u32(ctx.get(), id);
+            default: return def;
+        }
+    };
+
+    bool has_glp = false;
+    const int64_t n_kv = gguf_get_n_kv(ctx.get());
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const char * k = gguf_get_key(ctx.get(), i);
+        if (k && std::strncmp(k, "glp.", 4) == 0) {
+            has_glp = true;
+            break;
+        }
+    }
+    if (has_glp) {
+        out.layout         = "glp";
+        out.mode           = get_str("glp.mode", "project");
+        out.spec_version   = get_int("glp.spec_version", 1);
+        out.rank           = get_int("glp.rank", 1);
+        out.hook_point     = get_str("glp.hook_point", "residual_stream_post_layer");
+        out.alpha_default  = get_num("glp.alpha_default", 1.0);
+        out.content_sha256 = get_str("glp.content_sha256", "");
+    } else {
+        out.layout        = "llama_cpp";
+        out.mode          = "add";
+        out.spec_version  = 0;
+        out.rank          = 1;
+        out.hook_point    = "residual_stream_post_layer";
+        out.alpha_default = 1.0;
+    }
+
+    std::set<int> layer_set;
+    const int64_t n_tensors = gguf_get_n_tensors(ctx.get());
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * tn = gguf_get_tensor_name(ctx.get(), i);
+        if (!tn || std::strncmp(tn, "direction.", 10) != 0) continue;
+        const std::string rest(tn + 10);
+        const size_t dot = rest.find('.');
+        const std::string ls = dot == std::string::npos ? rest : rest.substr(0, dot);
+        char * e = nullptr;
+        const long l = std::strtol(ls.c_str(), &e, 10);
+        if (e && *e == '\0' && l >= 0) {
+            layer_set.insert((int) l);
+        }
+    }
+    out.layers.assign(layer_set.begin(), layer_set.end());
+}
+
+struct SafetensorsEntry {
+    std::string name;
+    std::vector<size_t> shape;
+    std::vector<float> data;
+};
+
+static std::string encode_safetensors_binary(const std::vector<SafetensorsEntry> & entries,
+                                             const json & metadata) {
+    json header = json::object();
+    if (!metadata.empty()) {
+        header["__metadata__"] = metadata;
+    }
+    size_t offset = 0;
+    for (const auto & e : entries) {
+        const size_t nbytes = e.data.size() * sizeof(float);
+        json shp = json::array();
+        for (size_t d : e.shape) shp.push_back(d);
+        header[e.name] = {
+            {"dtype", "F32"},
+            {"shape", shp},
+            {"data_offsets", json::array({offset, offset + nbytes})},
+        };
+        offset += nbytes;
+    }
+    std::string hdr_str = header.dump();
+    while (hdr_str.size() % 8 != 0) hdr_str.push_back(' ');
+
+    const uint64_t hdr_len = (uint64_t) hdr_str.size();
+    std::string out;
+    out.resize(8 + hdr_str.size() + offset);
+    for (int i = 0; i < 8; ++i) {
+        out[(size_t) i] = (char) ((hdr_len >> (8 * i)) & 0xFFu);
+    }
+    std::memcpy(out.data() + 8, hdr_str.data(), hdr_str.size());
+    size_t cur = 8 + hdr_str.size();
+    for (const auto & e : entries) {
+        const size_t nbytes = e.data.size() * sizeof(float);
+        if (nbytes > 0) {
+            std::memcpy(out.data() + cur, e.data.data(), nbytes);
+            cur += nbytes;
+        }
+    }
+    return out;
 }
 
 static std::FILE * open_unique_temp_file(const char * prefix, std::string & out_path) {
@@ -353,6 +623,7 @@ struct strata_context_impl {
         std::string cmd;
         const char * reply_prefix = "";
         int timeout_ms = 60000;
+        std::function<bool(std::string & err)> custom_fn;
         std::string reply;
         std::string err;
         bool ok = false;
@@ -362,6 +633,23 @@ struct strata_context_impl {
     };
     std::mutex                             admin_mu;
     std::deque<std::shared_ptr<AdminCmd>>  admin_queue;
+
+    // Native Hademarus Tier 1 / Tier 2 control-vector registry and geometry cache.
+    std::mutex                                          cvec_reg_mu;
+    std::map<std::string, RegisteredCvec>               cvec_registry;
+    std::string                                         default_cvec_name;
+    std::vector<std::pair<std::string, std::string>>    startup_cvecs;
+    std::mutex                                          task_cvec_mu;
+    std::unordered_map<int, std::optional<CvecRequestRef>> task_cvecs;
+    // Queue-thread-only active GPU vector tracking (never accessed concurrently with engine commands).
+    std::string                                         active_cvec_key;
+    bool                                                active_cvec_synced = false;
+    // Cached geometry populated lazily by GET /v1/diagnostics/info.
+    std::mutex                                          diag_geom_mu;
+    bool                                                diag_geom_ready = false;
+    int                                                 diag_num_layers = 0;
+    int                                                 diag_hidden_size = 0;
+    int                                                 diag_num_streams = 1;
 
     void drain_admin_commands(bool abort_only = false) {
         while (true) {
@@ -375,6 +663,8 @@ struct strata_context_impl {
             if (abort_only || stopping.load() || engine_dead.load() || !engine.alive()) {
                 c->ok = false;
                 c->err = "the engine is not running";
+            } else if (c->custom_fn) {
+                c->ok = c->custom_fn(c->err);
             } else {
                 c->ok = engine.command(c->cmd, c->reply_prefix, c->reply, c->err, c->timeout_ms);
             }
@@ -384,6 +674,211 @@ struct strata_context_impl {
             }
             c->cv.notify_one();
         }
+    }
+
+    bool run_on_queue_thread(std::function<bool(std::string & err)> fn, std::string & err) {
+        if (stopping.load() || engine_dead.load() || !engine.alive()) {
+            err = "the engine is not running";
+            return false;
+        }
+        auto req = std::make_shared<AdminCmd>();
+        req->custom_fn = std::move(fn);
+        {
+            std::lock_guard<std::mutex> lk(admin_mu);
+            if (stopping.load()) {
+                err = "server shutting down";
+                return false;
+            }
+            admin_queue.push_back(req);
+        }
+        {
+            server_task wake(SERVER_TASK_TYPE_NEXT_RESPONSE);
+            wake.id = queue_tasks.get_new_id();
+            queue_tasks.post(std::move(wake));
+        }
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&]() { return req->done || stopping.load(); });
+        if (!req->done) {
+            err = "server shutting down";
+            return false;
+        }
+        err = std::move(req->err);
+        return req->ok;
+    }
+
+    // Must be called ONLY on the queue thread (when slot is idle) or during load() before loop starts.
+    bool ensure_engine_cvec_on_queue(const std::optional<CvecRequestRef> & want, std::string & err) {
+        const bool cvec_supported = !engine_is_poly && !engine_is_hy4 && !engine_is_ik2 && !engine_is_inkling_metal;
+        if (!want.has_value()) {
+            if (!cvec_supported) {
+                active_cvec_key.clear();
+                active_cvec_synced = true;
+                return true;
+            }
+            if (active_cvec_synced && active_cvec_key.empty()) {
+                return true;
+            }
+            std::string reply;
+            if (!engine.command("CVEC_CLEAR", "CVEC", reply, err, 60000)) {
+                return false;
+            }
+            active_cvec_key.clear();
+            active_cvec_synced = true;
+            return true;
+        }
+        if (!cvec_supported) {
+            err = "control vectors are not supported by this engine backend";
+            return false;
+        }
+        if (active_cvec_synced && active_cvec_key == want->cache_key) {
+            return true;
+        }
+        std::ostringstream cmd;
+        cmd << "CVEC_LOAD ";
+        if (want->has_alpha) {
+            cmd << want->alpha;
+        } else {
+            cmd << "-1";
+        }
+        cmd << " -1 " << want->file_path;
+        std::string reply;
+        if (!engine.command(cmd.str(), "CVEC", reply, err, 60000)) {
+            active_cvec_synced = false;
+            return false;
+        }
+        active_cvec_key = want->cache_key;
+        active_cvec_synced = true;
+        return true;
+    }
+
+    bool resolve_cvec_spec(const std::string & spec, CvecRequestRef & out, std::string & err) {
+        std::string base_name;
+        double alpha_val = -1.0;
+        bool has_alpha = false;
+        if (!split_cvec_spec(spec, base_name, alpha_val, has_alpha, err)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(cvec_reg_mu);
+        auto it = cvec_registry.find(base_name);
+        if (it == cvec_registry.end()) {
+            err = "unknown control_vector '" + base_name + "'";
+            return false;
+        }
+        out.name = it->second.name;
+        out.file_path = it->second.file_path;
+        out.has_alpha = has_alpha;
+        out.alpha = alpha_val;
+        out.cache_key = has_alpha ? (it->second.name + ":" + std::to_string(alpha_val) + "@" + it->second.runtime_digest)
+                                  : (it->second.name + "@" + it->second.runtime_digest);
+        return true;
+    }
+
+    bool resolve_request_cvec(const json & body, std::optional<CvecRequestRef> & out,
+                              std::string & stripped_model, bool & model_was_aliased, std::string & err) {
+        out.reset();
+        model_was_aliased = false;
+        std::string alias_spec;
+        bool has_alias = false;
+        if (body.contains("model") && body.at("model").is_string()) {
+            const std::string raw_model = body.at("model").get<std::string>();
+            if (!parse_model_alias(raw_model, stripped_model, alias_spec, has_alias, err)) {
+                return false;
+            }
+            model_was_aliased = has_alias;
+        }
+
+        if (body.contains("control_vector")) {
+            const json & cv = body.at("control_vector");
+            if (cv.is_null()) {
+                return true; // explicit null always forces stock (Tier 1 §1.4)
+            }
+            if (!cv.is_string() || cv.get<std::string>().empty()) {
+                err = "control_vector must be a non-empty string or null";
+                return false;
+            }
+            const std::string explicit_spec = cv.get<std::string>();
+            if (has_alias && alias_spec != explicit_spec) {
+                err = "conflicting model alias '@" + alias_spec + "' and explicit control_vector '" + explicit_spec + "'";
+                return false;
+            }
+            CvecRequestRef ref;
+            if (!resolve_cvec_spec(explicit_spec, ref, err)) return false;
+            out = std::move(ref);
+            return true;
+        }
+        if (has_alias) {
+            if (alias_spec == "stock") {
+                return true;
+            }
+            CvecRequestRef ref;
+            if (!resolve_cvec_spec(alias_spec, ref, err)) return false;
+            out = std::move(ref);
+            return true;
+        }
+        std::string def_name;
+        {
+            std::lock_guard<std::mutex> lk(cvec_reg_mu);
+            def_name = default_cvec_name;
+        }
+        if (!def_name.empty()) {
+            CvecRequestRef ref;
+            if (!resolve_cvec_spec(def_name, ref, err)) return false;
+            out = std::move(ref);
+            return true;
+        }
+        return true;
+    }
+
+    bool register_cvec_on_queue(const std::string & name, const std::string & file_path, bool owned_file,
+                                RegisteredCvec & out_meta, std::string & err) {
+        if (name.empty() || name.find('@') != std::string::npos ||
+            name.find(':') != std::string::npos || name == "stock") {
+            err = "invalid control vector name '" + name + "': must not be empty, contain '@'/':', or equal 'stock'";
+            if (owned_file) remove_file_quiet(file_path);
+            return false;
+        }
+        if (file_path.find('\n') != std::string::npos || file_path.find('\r') != std::string::npos) {
+            err = "control vector path must not contain newlines";
+            if (owned_file) remove_file_quiet(file_path);
+            return false;
+        }
+        std::string reply;
+        if (!engine.command("CVEC_LOAD -1 -1 " + file_path, "CVEC", reply, err, 60000)) {
+            active_cvec_synced = false;
+            if (owned_file) remove_file_quiet(file_path);
+            return false;
+        }
+        std::istringstream iss(reply);
+        std::string tag, status, digest, summary;
+        iss >> tag >> status >> digest >> summary;
+
+        RegisteredCvec rec;
+        rec.name = name;
+        rec.file_path = file_path;
+        rec.owned_file = owned_file;
+        rec.runtime_digest = digest;
+        inspect_gguf_cvec_metadata(file_path, rec);
+        if (rec.content_sha256.empty()) {
+            std::ifstream f(file_path, std::ios::binary);
+            std::string raw_all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            rec.content_sha256 = sha256_hex(raw_all.data(), raw_all.size());
+        }
+
+        std::string old_owned;
+        {
+            std::lock_guard<std::mutex> lk(cvec_reg_mu);
+            auto it = cvec_registry.find(name);
+            if (it != cvec_registry.end() && it->second.owned_file && it->second.file_path != file_path) {
+                old_owned = it->second.file_path;
+            }
+            cvec_registry[name] = rec;
+        }
+        if (!old_owned.empty()) remove_file_quiet(old_owned);
+
+        active_cvec_key = rec.name + "@" + rec.runtime_digest;
+        active_cvec_synced = true;
+        out_meta = std::move(rec);
+        return true;
     }
 
     bool run_admin_command(const std::string & cmd, const char * reply_prefix,
@@ -567,6 +1062,27 @@ struct strata_context_impl {
                     t.id, t.params.sampling.grammar.grammar.size());
         }
 
+        {
+            std::optional<CvecRequestRef> want_cvec;
+            bool has_entry = false;
+            {
+                std::lock_guard<std::mutex> lk(task_cvec_mu);
+                auto it = task_cvecs.find(t.id);
+                if (it != task_cvecs.end()) {
+                    want_cvec = std::move(it->second);
+                    task_cvecs.erase(it);
+                    has_entry = true;
+                }
+            }
+            if (has_entry) {
+                std::string cerr;
+                if (!ensure_engine_cvec_on_queue(want_cvec, cerr)) {
+                    send_error(t, cerr, ERROR_TYPE_INVALID_REQUEST);
+                    slot.release();
+                    return;
+                }
+            }
+        }
         const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys);
         if (!engine.send_request(header, ids)) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
@@ -1480,7 +1996,8 @@ struct strata_context_impl {
     // (a control token's text inside a message, literals.hpp)
     std::unique_ptr<res_generator> handle_completions(const server_http_req & req, const json & data,
                                                       const std::vector<raw_buffer> & files, task_response_type res_type,
-                                                      const std::vector<std::pair<size_t, size_t>> & plain = {}) {
+                                                      const std::vector<std::pair<size_t, size_t>> & plain = {},
+                                                      std::optional<CvecRequestRef> want_cvec = std::nullopt) {
         auto res = create_response();
         auto completion_id = gen_chatcmplid();
         auto & rd = res->rd;
@@ -1535,6 +2052,10 @@ struct strata_context_impl {
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = model_name;
 
+            {
+                std::lock_guard<std::mutex> lk(task_cvec_mu);
+                task_cvecs[task.id] = std::move(want_cvec);
+            }
             std::vector<server_task> tasks;
             tasks.push_back(std::move(task));
             rd.post_tasks(std::move(tasks));
@@ -1732,6 +2253,14 @@ void strata_context::set_mmproj_swap(const std::string & worker_exe, const std::
     impl->swap_idle_s = idle_s;
 }
 
+void strata_context::add_startup_control_vector(const std::string & name, const std::string & path) {
+    impl->startup_cvecs.emplace_back(name, path);
+}
+
+void strata_context::set_default_control_vector(const std::string & name) {
+    impl->default_cvec_name = name;
+}
+
 bool strata_context::load(common_params & params, std::string & err) {
     auto & I = *impl;
     if (I.engine_is_hy4) {
@@ -1904,6 +2433,32 @@ bool strata_context::load(common_params & params, std::string & err) {
         });
         I.swap_timer.detach(); // (it only sleeps and posts; terminate() sets `stopping`)
     }
+    // Register CLI --control-vector presets and validate --default-control-vector fail-closed at startup.
+    for (const auto & kv : I.startup_cvecs) {
+        RegisteredCvec meta;
+        std::string cerr;
+        if (!I.register_cvec_on_queue(kv.first, kv.second, /* owned_file */ false, meta, cerr)) {
+            err = "failed to load --control-vector '" + kv.first + "=" + kv.second + "': " + cerr;
+            return false;
+        }
+        LOG_INF("control vector registered: name=%s mode=%s spec=v%d rank=%d layers=%zu digest=%s\n",
+                meta.name.c_str(), meta.mode.c_str(), meta.spec_version, meta.rank,
+                meta.layers.size(), meta.runtime_digest.c_str());
+    }
+    if (!I.default_cvec_name.empty()) {
+        CvecRequestRef ref;
+        std::string cerr;
+        if (!I.resolve_cvec_spec(I.default_cvec_name, ref, cerr)) {
+            err = "--default-control-vector '" + I.default_cvec_name + "' invalid: " + cerr;
+            return false;
+        }
+        LOG_INF("default control vector active for OpenAI routes: %s\n", I.default_cvec_name.c_str());
+    }
+    if (!I.startup_cvecs.empty()) {
+        // Leave engine synced to stock until a request asks for steering.
+        std::string cerr;
+        I.ensure_engine_cvec_on_queue(std::nullopt, cerr);
+    }
     I.metrics.init();
     return true;
 }
@@ -1923,6 +2478,15 @@ void strata_context::terminate() {
     if (impl->worker) {
         impl->worker->quit();
         impl->worker.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl->cvec_reg_mu);
+        for (const auto & kv : impl->cvec_registry) {
+            if (kv.second.owned_file) {
+                remove_file_quiet(kv.second.file_path);
+            }
+        }
+        impl->cvec_registry.clear();
     }
     impl->engine.quit();
     if (impl->mctx) {
@@ -1970,9 +2534,25 @@ void strata_context::init_routes(server_http_context & http) {
 
     auto get_models = [I](const server_http_req &) {
         auto res = I->create_response();
+        json arr = json::array();
+        const json base_info = I->model_info_json();
+        arr.push_back(base_info);
+        {
+            std::lock_guard<std::mutex> lk(I->cvec_reg_mu);
+            for (const auto & kv : I->cvec_registry) {
+                json alias_info = base_info;
+                alias_info["id"] = I->model_name + "@" + kv.first;
+                arr.push_back(std::move(alias_info));
+            }
+            if (!I->default_cvec_name.empty()) {
+                json stock_info = base_info;
+                stock_info["id"] = I->model_name + "@stock";
+                arr.push_back(std::move(stock_info));
+            }
+        }
         res->ok(json {
             {"object", "list"},
-            {"data", json::array({ I->model_info_json() })},
+            {"data", std::move(arr)},
         });
         return res;
     };
@@ -2056,14 +2636,34 @@ void strata_context::init_routes(server_http_context & http) {
         std::vector<raw_buffer> files;
         std::vector<std::pair<size_t, size_t>> plain;
         json body = json::parse(req.body);
+        std::optional<CvecRequestRef> want_cvec;
+        std::string stripped_model, cerr;
+        bool aliased = false;
+        if (!I->resolve_request_cvec(body, want_cvec, stripped_model, aliased, cerr)) {
+            auto res = I->create_response();
+            res->error(format_error_response(cerr, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (aliased) body["model"] = stripped_model;
+        body.erase("control_vector");
         json body_parsed = parse_chat(body, files, plain);
-        return I->handle_completions(req, body_parsed, files, TASK_RESPONSE_TYPE_OAI_CHAT, plain);
+        return I->handle_completions(req, body_parsed, files, TASK_RESPONSE_TYPE_OAI_CHAT, plain, std::move(want_cvec));
     };
 
     auto post_completions_oai = [I](const server_http_req & req) {
         std::vector<raw_buffer> files;
-        const json body = json::parse(req.body);
-        return I->handle_completions(req, body, files, TASK_RESPONSE_TYPE_OAI_CMPL);
+        json body = json::parse(req.body);
+        std::optional<CvecRequestRef> want_cvec;
+        std::string stripped_model, cerr;
+        bool aliased = false;
+        if (!I->resolve_request_cvec(body, want_cvec, stripped_model, aliased, cerr)) {
+            auto res = I->create_response();
+            res->error(format_error_response(cerr, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (aliased) body["model"] = stripped_model;
+        body.erase("control_vector");
+        return I->handle_completions(req, body, files, TASK_RESPONSE_TYPE_OAI_CMPL, {}, std::move(want_cvec));
     };
 
     auto post_completions = [I](const server_http_req & req) {
@@ -2421,6 +3021,673 @@ void strata_context::init_routes(server_http_context & http) {
         });
         return res;
     };
+
+    // ---- Native Hademarus Protocol v1 (Tier 1 + Tier 2) under /v1/* ---------------------------------------------
+    auto get_control_vectors = [I](const server_http_req &) {
+        auto res = I->create_response();
+        json arr = json::array();
+        json def_val = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(I->cvec_reg_mu);
+            if (!I->default_cvec_name.empty()) def_val = I->default_cvec_name;
+            for (const auto & kv : I->cvec_registry) {
+                const auto & c = kv.second;
+                arr.push_back(json{
+                    {"name", c.name},
+                    {"model_alias", I->model_name + "@" + c.name},
+                    {"layout", c.layout},
+                    {"mode", c.mode},
+                    {"spec_version", c.spec_version},
+                    {"rank", c.rank},
+                    {"hook_point", c.hook_point},
+                    {"alpha_default", c.alpha_default},
+                    {"layers", c.layers},
+                    {"content_sha256", c.content_sha256},
+                    {"runtime_digest", c.runtime_digest},
+                    {"provenance_warnings", c.provenance_warnings},
+                });
+            }
+        }
+        res->ok(json{
+            {"default_control_vector", def_val},
+            {"control_vectors", std::move(arr)},
+        });
+        return res;
+    };
+
+    auto ensure_diag_geometry = [I](int & num_layers, int & hidden_size, int & num_streams, std::string & err) -> bool {
+        {
+            std::lock_guard<std::mutex> lk(I->diag_geom_mu);
+            if (I->diag_geom_ready) {
+                num_layers = I->diag_num_layers;
+                hidden_size = I->diag_hidden_size;
+                num_streams = I->diag_num_streams;
+                return true;
+            }
+        }
+        std::string tmp_path;
+        std::FILE * tf = open_unique_temp_file("unbiased-strata-geom-", tmp_path);
+        if (tf == nullptr) {
+            err = "cannot create temporary geometry probe file";
+            return false;
+        }
+        std::fclose(tf);
+        struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
+
+        std::string reply;
+        const std::string cmd = "INSPECT_ACTS 0 all -1 " + tmp_path + " | 1";
+        if (!I->run_admin_command(cmd, "INSPECT", reply, err, 120000)) {
+            return false;
+        }
+        std::ifstream in(tmp_path, std::ios::binary);
+        char magic[4] = {};
+        uint32_t hdr[5] = {};
+        if (!in.read(magic, 4) || std::memcmp(magic, "SACT", 4) != 0 ||
+            !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+            err = "malformed SACT header while probing model geometry";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(I->diag_geom_mu);
+            I->diag_num_layers  = (int) hdr[1];
+            I->diag_num_streams = (int) hdr[3];
+            I->diag_hidden_size = (int) hdr[4];
+            I->diag_geom_ready  = true;
+            num_layers  = I->diag_num_layers;
+            hidden_size = I->diag_hidden_size;
+            num_streams = I->diag_num_streams;
+        }
+        return true;
+    };
+
+    auto get_diagnostics_info = [I, ensure_diag_geometry](const server_http_req &) {
+        auto res = I->create_response();
+        int num_layers = 0, hidden_size = 0, num_streams = 1;
+        std::string err;
+        if (!ensure_diag_geometry(num_layers, hidden_size, num_streams, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_SERVER));
+            return res;
+        }
+        std::string kv_quant = "fp16";
+        for (size_t i = 0; i < I->engine_args.size(); ++i) {
+            if (I->engine_args[i] == "--kv" && i + 1 < I->engine_args.size()) {
+                kv_quant = I->engine_args[i + 1];
+            }
+        }
+        const std::string tmpl = common_chat_templates_source(I->chat_params.tmpls.get());
+        const std::string tmpl_sha = tmpl.empty() ? std::string() : sha256_hex(tmpl.data(), tmpl.size());
+        const std::string q_sha = I->model_path.empty()
+            ? std::string("unknown")
+            : sha256_hex(I->model_path.data(), I->model_path.size());
+        const std::string q_spec = I->model_path.empty()
+            ? std::string("unknown")
+            : std::filesystem::path(I->model_path).filename().string();
+        json stream_modes = num_streams > 1
+            ? json::array({"concat", "mean", "per_stream", "single"})
+            : json::array({"single"});
+        res->ok(json{
+            {"protocol_version", 1},
+            {"engine", "unbiased-strata"},
+            {"engine_version", std::string(llama_build_info()).substr(0, 64)},
+            {"server", "unbiased-strata"},
+            {"model_id", I->model_name},
+            {"quant_sha256", q_sha},
+            {"quant_spec", q_spec},
+            {"num_layers", num_layers},
+            {"hidden_size", hidden_size},
+            {"num_streams", num_streams},
+            {"kv_cache_quant", kv_quant},
+            {"context_length", I->n_ctx},
+            {"supported_sites", json::array({"residual_stream_post_layer"})},
+            {"supported_stream_modes", stream_modes},
+            {"chat_template_sha256", tmpl_sha},
+            {"chat_template", tmpl},
+            {"reasoning_tags", json::array({"<think>", "</think>"})},
+        });
+        return res;
+    };
+
+    auto post_diagnostics_cvec_register = [I](const server_http_req & req) {
+        auto res = I->create_response();
+        std::string name = req.get_param("name");
+        if (name.empty()) {
+            for (const auto & h : req.headers) {
+                std::string k = h.first;
+                std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (k == "x-control-vector-name") {
+                    name = h.second;
+                    break;
+                }
+            }
+        }
+        const uint8_t * raw_ptr = nullptr;
+        size_t raw_len = 0;
+        if (!req.files.empty()) {
+            auto fit = req.files.find("file");
+            if (fit == req.files.end()) {
+                res->error(format_error_response("missing 'file' part in multipart upload", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (name.empty()) {
+                auto nit = req.files.find("name");
+                if (nit != req.files.end()) {
+                    name.assign(reinterpret_cast<const char *>(nit->second.data.data()), nit->second.data.size());
+                }
+            }
+            raw_ptr = fit->second.data.data();
+            raw_len = fit->second.data.size();
+        } else {
+            raw_ptr = reinterpret_cast<const uint8_t *>(req.body.data());
+            raw_len = req.body.size();
+        }
+        if (name.empty()) {
+            res->error(format_error_response("missing control vector 'name' parameter", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (raw_ptr == nullptr || raw_len == 0) {
+            res->error(format_error_response("empty control vector payload", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::string tmp_path;
+        std::FILE * tf = open_unique_temp_file("unbiased-strata-reg-", tmp_path);
+        if (tf == nullptr) {
+            res->error(format_error_response("cannot create temporary control vector file", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const size_t wrote = std::fwrite(raw_ptr, 1, raw_len, tf);
+        std::fclose(tf);
+        if (wrote != raw_len) {
+            remove_file_quiet(tmp_path);
+            res->error(format_error_response("failed writing temporary control vector file", ERROR_TYPE_SERVER));
+            return res;
+        }
+
+        RegisteredCvec meta;
+        std::string err;
+        const bool ok = I->run_on_queue_thread([I, &name, &tmp_path, &meta](std::string & qerr) {
+            return I->register_cvec_on_queue(name, tmp_path, /* owned_file */ true, meta, qerr);
+        }, err);
+        if (!ok) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        res->ok(json{
+            {"name", meta.name},
+            {"content_sha256", meta.content_sha256},
+            {"runtime_digest", meta.runtime_digest},
+            {"layers", meta.layers},
+            {"cache_isolated", true},
+            {"provenance_warnings", meta.provenance_warnings},
+        });
+        return res;
+    };
+
+    auto delete_diagnostics_cvec = [I](const server_http_req & req) {
+        auto res = I->create_response();
+        const std::string name = req.get_param("name");
+        if (name.empty()) {
+            res->error(format_error_response("missing control vector name", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::string owned_to_remove;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(I->cvec_reg_mu);
+            auto it = I->cvec_registry.find(name);
+            if (it != I->cvec_registry.end()) {
+                found = true;
+                if (it->second.owned_file) owned_to_remove = it->second.file_path;
+                I->cvec_registry.erase(it);
+            }
+        }
+        if (!found) {
+            res->error(format_error_response("control vector '" + name + "' not found", ERROR_TYPE_NOT_FOUND));
+            return res;
+        }
+        std::string err;
+        I->run_on_queue_thread([I, &name](std::string & qerr) {
+            if (I->active_cvec_key.rfind(name + "@", 0) == 0 || I->active_cvec_key.rfind(name + ":", 0) == 0) {
+                I->ensure_engine_cvec_on_queue(std::nullopt, qerr);
+            }
+            return true;
+        }, err);
+        if (!owned_to_remove.empty()) remove_file_quiet(owned_to_remove);
+        res->ok(json{{"deleted", true}});
+        return res;
+    };
+
+    auto post_diagnostics_capture = [I, join_i32_csv](const server_http_req & req) {
+        auto res = I->create_response();
+        const auto t0 = std::chrono::steady_clock::now();
+        const json body = json::parse(req.body);
+        if (!body.contains("prompts") || !body.at("prompts").is_array() || body.at("prompts").empty()) {
+            res->error(format_error_response("prompts must be a non-empty list", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const bool tokenized = json_value(body, "tokenized", false);
+        std::string site_name = "residual_stream_post_layer";
+        if (body.contains("sites") && body.at("sites").is_array() && !body.at("sites").empty()) {
+            site_name = body.at("sites")[0].get<std::string>();
+            if (site_name != "residual_stream_post_layer") {
+                res->error(format_error_response("unsupported hook site '" + site_name + "'", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+        const std::string stream_mode = json_value(body, "stream_mode", std::string("mean"));
+        if (stream_mode != "concat" && stream_mode != "mean" && stream_mode != "per_stream" && stream_mode != "single") {
+            res->error(format_error_response("unsupported stream_mode '" + stream_mode + "'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::string layers_spec = "all";
+        if (body.contains("layers") && body.at("layers").is_array() && !body.at("layers").empty()) {
+            std::vector<int32_t> ls;
+            for (const auto & v : body.at("layers")) ls.push_back(v.get<int32_t>());
+            layers_spec = join_i32_csv(ls);
+        }
+
+        // Diagnostics endpoints NEVER inherit default_control_vector!
+        std::optional<CvecRequestRef> want_cvec;
+        if (body.contains("control_vector") && !body.at("control_vector").is_null()) {
+            if (!body.at("control_vector").is_string() || body.at("control_vector").get<std::string>().empty()) {
+                res->error(format_error_response("control_vector must be a non-empty string or null", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            CvecRequestRef ref;
+            std::string cerr;
+            if (!I->resolve_cvec_spec(body.at("control_vector").get<std::string>(), ref, cerr)) {
+                res->error(format_error_response(cerr, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            want_cvec = std::move(ref);
+        }
+
+        std::vector<SafetensorsEntry> entries;
+        json token_counts = json::array();
+        std::string pos_meta_str = "last_prompt_token";
+        const json pos_val = body.contains("position") ? body.at("position") : json("last_prompt_token");
+        if (pos_val.is_string()) pos_meta_str = pos_val.get<std::string>();
+        else if (pos_val.is_number_integer()) pos_meta_str = std::to_string(pos_val.get<int64_t>());
+
+        const auto & prompts_arr = body.at("prompts");
+        for (size_t p_idx = 0; p_idx < prompts_arr.size(); ++p_idx) {
+            std::vector<int32_t> ids;
+            if (tokenized) {
+                const json tok_j = prompts_arr[p_idx].is_string()
+                    ? json::parse(prompts_arr[p_idx].get<std::string>())
+                    : prompts_arr[p_idx];
+                if (!tok_j.is_array()) {
+                    res->error(format_error_response("tokenized prompt must be a JSON int array", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                for (const auto & v : tok_j) ids.push_back(v.get<int32_t>());
+            } else {
+                ids = tokenize_mixed(I->vocab, prompts_arr[p_idx], /* add_special */ true, /* parse_special */ true);
+            }
+            if (ids.empty()) {
+                res->error(format_error_response("prompt tokenized to zero tokens", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if ((long long) ids.size() > I->n_ctx) {
+                res->error(format_error_response("prompt length exceeds context_length", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const int n_tok = (int) ids.size();
+            token_counts.push_back(n_tok);
+
+            bool single_pos = false;
+            std::string pos_spec = "-1";
+            if (pos_val.is_number_integer()) {
+                int idx = (int) pos_val.get<int64_t>();
+                if (idx < 0) idx = n_tok + idx;
+                idx = std::max(0, std::min(n_tok - 1, idx));
+                pos_spec = std::to_string(idx);
+                single_pos = true;
+            } else if (pos_val.is_string()) {
+                const std::string ps = pos_val.get<std::string>();
+                if (ps == "last" || ps == "last_prompt_token") {
+                    pos_spec = "-1";
+                    single_pos = true;
+                } else if (ps == "all") {
+                    pos_spec = "all";
+                    single_pos = false;
+                } else if (ps.rfind("sample_", 0) == 0) {
+                    const int k_req = std::max(1, std::atoi(ps.substr(7).c_str()));
+                    const int k = std::min(k_req, n_tok);
+                    std::set<int32_t> picked;
+                    if (k == 1) {
+                        picked.insert(0);
+                    } else {
+                        for (int i = 0; i < k; ++i) {
+                            const int idx = (int) ((double) i * (double) (n_tok - 1) / (double) (k - 1));
+                            picked.insert(idx);
+                        }
+                    }
+                    std::vector<int32_t> pv(picked.begin(), picked.end());
+                    pos_spec = join_i32_csv(pv);
+                    single_pos = false;
+                } else {
+                    res->error(format_error_response("unsupported capture position '" + ps + "'", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            } else {
+                single_pos = true;
+            }
+
+            std::string tmp_path;
+            std::FILE * tf = open_unique_temp_file("unbiased-strata-cap-", tmp_path);
+            if (tf == nullptr) {
+                res->error(format_error_response("cannot create temporary capture file", ERROR_TYPE_SERVER));
+                return res;
+            }
+            std::fclose(tf);
+            struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
+
+            const int apply_flag = want_cvec.has_value() ? 1 : 0;
+            const std::string cmd = "INSPECT_ACTS " + std::to_string(apply_flag) + " " + layers_spec + " " +
+                                    pos_spec + " " + tmp_path + " | " + join_i32_csv(ids);
+            std::string err;
+            const bool ok = I->run_on_queue_thread([I, &want_cvec, &cmd](std::string & qerr) {
+                if (!I->ensure_engine_cvec_on_queue(want_cvec, qerr)) return false;
+                std::string reply;
+                return I->engine.command(cmd, "INSPECT", reply, qerr, 300000);
+            }, err);
+            if (!ok) {
+                res->error(format_error_response(err, ERROR_TYPE_SERVER));
+                return res;
+            }
+
+            std::ifstream in(tmp_path, std::ios::binary);
+            char magic[4] = {};
+            uint32_t hdr[5] = {};
+            if (!in.read(magic, 4) || std::memcmp(magic, "SACT", 4) != 0 ||
+                !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+                res->error(format_error_response("malformed SACT file from engine", ERROR_TYPE_SERVER));
+                return res;
+            }
+            const uint32_t n_layers = hdr[1], n_pos = hdr[2], hc = hdr[3], n_embd = hdr[4];
+            std::vector<int32_t> layers(n_layers), positions(n_pos);
+            if (n_layers && !in.read(reinterpret_cast<char *>(layers.data()), (std::streamsize) (n_layers * 4))) {
+                res->error(format_error_response("truncated SACT layers", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (n_pos && !in.read(reinterpret_cast<char *>(positions.data()), (std::streamsize) (n_pos * 4))) {
+                res->error(format_error_response("truncated SACT positions", ERROR_TYPE_SERVER));
+                return res;
+            }
+            const size_t total_f = (size_t) n_layers * (size_t) n_pos * (size_t) hc * (size_t) n_embd;
+            std::vector<float> buf(total_f);
+            if (total_f && !in.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) (total_f * sizeof(float)))) {
+                res->error(format_error_response("truncated SACT payload", ERROR_TYPE_SERVER));
+                return res;
+            }
+
+            for (uint32_t li = 0; li < n_layers; ++li) {
+                SafetensorsEntry e;
+                e.name = "p" + std::to_string(p_idx) + ".layer." + std::to_string(layers[li]) + "." + site_name;
+                const float * lptr = buf.data() + (size_t) li * (size_t) n_pos * (size_t) hc * (size_t) n_embd;
+                if (stream_mode == "concat") {
+                    const size_t w = (size_t) hc * (size_t) n_embd;
+                    e.shape = single_pos ? std::vector<size_t>{w} : std::vector<size_t>{(size_t) n_pos, w};
+                    e.data.assign(lptr, lptr + (size_t) n_pos * w);
+                } else if (stream_mode == "per_stream") {
+                    e.shape = single_pos
+                        ? std::vector<size_t>{(size_t) hc, (size_t) n_embd}
+                        : std::vector<size_t>{(size_t) n_pos, (size_t) hc, (size_t) n_embd};
+                    e.data.assign(lptr, lptr + (size_t) n_pos * (size_t) hc * (size_t) n_embd);
+                } else if (stream_mode == "single") {
+                    e.shape = single_pos ? std::vector<size_t>{(size_t) n_embd} : std::vector<size_t>{(size_t) n_pos, (size_t) n_embd};
+                    e.data.resize((size_t) n_pos * (size_t) n_embd);
+                    for (uint32_t pi = 0; pi < n_pos; ++pi) {
+                        const float * src_p = lptr + (size_t) pi * (size_t) hc * (size_t) n_embd;
+                        std::memcpy(e.data.data() + (size_t) pi * (size_t) n_embd, src_p, (size_t) n_embd * sizeof(float));
+                    }
+                } else { // mean
+                    e.shape = single_pos ? std::vector<size_t>{(size_t) n_embd} : std::vector<size_t>{(size_t) n_pos, (size_t) n_embd};
+                    e.data.resize((size_t) n_pos * (size_t) n_embd, 0.0f);
+                    const double inv_hc = 1.0 / (double) std::max<uint32_t>(1, hc);
+                    for (uint32_t pi = 0; pi < n_pos; ++pi) {
+                        const float * src_p = lptr + (size_t) pi * (size_t) hc * (size_t) n_embd;
+                        float * dst_p = e.data.data() + (size_t) pi * (size_t) n_embd;
+                        for (uint32_t d = 0; d < n_embd; ++d) {
+                            double acc = 0.0;
+                            for (uint32_t s = 0; s < hc; ++s) acc += (double) src_p[(size_t) s * (size_t) n_embd + d];
+                            dst_p[d] = (float) (acc * inv_hc);
+                        }
+                    }
+                }
+                entries.push_back(std::move(e));
+            }
+        }
+
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::string kv_quant = "fp16";
+        for (size_t i = 0; i < I->engine_args.size(); ++i) {
+            if (I->engine_args[i] == "--kv" && i + 1 < I->engine_args.size()) kv_quant = I->engine_args[i + 1];
+        }
+        const std::string q_sha = I->model_path.empty()
+            ? std::string("unknown")
+            : sha256_hex(I->model_path.data(), I->model_path.size());
+        const json st_meta = {
+            {"quant_sha256", q_sha},
+            {"kv_cache_quant", kv_quant},
+            {"stream_mode", stream_mode},
+            {"position", pos_meta_str},
+            {"token_counts", token_counts.dump()},
+            {"elapsed_ms", std::to_string(elapsed_ms)},
+        };
+        res->status = 200;
+        res->content_type = "application/octet-stream";
+        res->data = encode_safetensors_binary(entries, st_meta);
+        return res;
+    };
+
+    auto post_diagnostics_logprobs = [I, join_i32_csv](const server_http_req & req) {
+        auto res = I->create_response();
+        const auto t0 = std::chrono::steady_clock::now();
+        const json body = json::parse(req.body);
+        if (!body.contains("prompt") || !body.at("prompt").is_string() || body.at("prompt").get<std::string>().empty()) {
+            res->error(format_error_response("prompt must be a non-empty string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string prompt_str = body.at("prompt").get<std::string>();
+        const std::string cont_str = (body.contains("continuation") && body.at("continuation").is_string())
+            ? body.at("continuation").get<std::string>()
+            : std::string();
+        const int top_k = std::max(1, json_value(body, "top_k", 64));
+        const int max_positions = std::max(1, json_value(body, "max_positions", 50));
+        const bool include_prompt_nll = json_value(body, "include_prompt_nll", false);
+
+        // Diagnostics endpoints NEVER inherit default_control_vector!
+        std::optional<CvecRequestRef> want_cvec;
+        if (body.contains("control_vector") && !body.at("control_vector").is_null()) {
+            if (!body.at("control_vector").is_string() || body.at("control_vector").get<std::string>().empty()) {
+                res->error(format_error_response("control_vector must be a non-empty string or null", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            CvecRequestRef ref;
+            std::string cerr;
+            if (!I->resolve_cvec_spec(body.at("control_vector").get<std::string>(), ref, cerr)) {
+                res->error(format_error_response(cerr, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            want_cvec = std::move(ref);
+        }
+
+        std::vector<int32_t> p_ids = tokenize_mixed(I->vocab, json(prompt_str), /* add_special */ true, /* parse_special */ true);
+        std::vector<int32_t> all_ids = p_ids;
+        std::vector<int32_t> positions;
+        if (!cont_str.empty()) {
+            std::vector<int32_t> c_ids = tokenize_mixed(I->vocab, json(cont_str), /* add_special */ false, /* parse_special */ true);
+            all_ids.insert(all_ids.end(), c_ids.begin(), c_ids.end());
+            const int m = std::min((int) c_ids.size(), max_positions);
+            if (!p_ids.empty() && m > 0) {
+                for (int i = 0; i < m; ++i) positions.push_back((int32_t) ((int) p_ids.size() - 1 + i));
+            }
+        } else if (include_prompt_nll && p_ids.size() >= 2) {
+            const int m = std::min((int) p_ids.size() - 1, max_positions);
+            const int start = (int) p_ids.size() - 1 - m;
+            for (int i = start; i < (int) p_ids.size() - 1; ++i) positions.push_back((int32_t) i);
+        } else if (!p_ids.empty()) {
+            positions.push_back((int32_t) (p_ids.size() - 1));
+        }
+
+        if (positions.empty()) {
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            res->ok(json{{"num_tokens", 0}, {"mean_nll", 0.0}, {"positions", json::array()}, {"elapsed_ms", elapsed_ms}});
+            return res;
+        }
+        if ((long long) all_ids.size() > I->n_ctx) {
+            res->error(format_error_response("prompt + continuation exceeds context_length", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::vector<std::vector<int32_t>> req_targets;
+        std::vector<int32_t> union_targets;
+        std::unordered_map<int32_t, size_t> target_idx;
+        if (body.contains("target_token_ids") && body.at("target_token_ids").is_array()) {
+            for (const auto & row : body.at("target_token_ids")) {
+                std::vector<int32_t> rvec;
+                if (row.is_array()) {
+                    for (const auto & tv : row) {
+                        const int32_t tid = tv.get<int32_t>();
+                        if (tid >= 0) {
+                            rvec.push_back(tid);
+                            if (target_idx.find(tid) == target_idx.end()) {
+                                target_idx[tid] = union_targets.size();
+                                union_targets.push_back(tid);
+                            }
+                        }
+                    }
+                }
+                req_targets.push_back(std::move(rvec));
+            }
+        }
+
+        std::string tmp_path;
+        std::FILE * tf = open_unique_temp_file("unbiased-strata-dlp-", tmp_path);
+        if (tf == nullptr) {
+            res->error(format_error_response("cannot create temporary logprobs file", ERROR_TYPE_SERVER));
+            return res;
+        }
+        std::fclose(tf);
+        struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
+
+        const int apply_flag = want_cvec.has_value() ? 1 : 0;
+        const int eff_req_k = union_targets.empty() ? top_k : 0;
+        const std::string pos_spec = join_i32_csv(positions);
+        const std::string tgt_spec = union_targets.empty() ? std::string("none") : join_i32_csv(union_targets);
+        const std::string cmd = "INSPECT_LOGPROBS " + std::to_string(apply_flag) + " " + std::to_string(eff_req_k) + " " +
+                                pos_spec + " " + tgt_spec + " " + tmp_path + " | " + join_i32_csv(all_ids);
+        std::string err;
+        const bool ok = I->run_on_queue_thread([I, &want_cvec, &cmd](std::string & qerr) {
+            if (!I->ensure_engine_cvec_on_queue(want_cvec, qerr)) return false;
+            std::string reply;
+            return I->engine.command(cmd, "INSPECT", reply, qerr, 300000);
+        }, err);
+        if (!ok) {
+            res->error(format_error_response(err, ERROR_TYPE_SERVER));
+            return res;
+        }
+
+        std::ifstream in(tmp_path, std::ios::binary);
+        char magic[4] = {};
+        uint32_t hdr[5] = {};
+        if (!in.read(magic, 4) || std::memcmp(magic, "SLGP", 4) != 0 ||
+            !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+            res->error(format_error_response("malformed SLGP file from engine", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const uint32_t n_pos = hdr[1], eff_k = hdr[2], n_tgt = hdr[3];
+        std::vector<int32_t> target_ids(n_tgt);
+        if (n_tgt && !in.read(reinterpret_cast<char *>(target_ids.data()), (std::streamsize) (n_tgt * 4))) {
+            res->error(format_error_response("truncated SLGP targets", ERROR_TYPE_SERVER));
+            return res;
+        }
+        std::unordered_map<int32_t, size_t> file_tgt_idx;
+        for (size_t i = 0; i < target_ids.size(); ++i) file_tgt_idx[target_ids[i]] = i;
+
+        json out_positions = json::array();
+        std::vector<int32_t> tids(eff_k);
+        std::vector<float> tlps(eff_k);
+        std::vector<float> tgt_lps(n_tgt);
+        double nll_sum = 0.0;
+        int nll_count = 0;
+        for (uint32_t pi = 0; pi < n_pos; ++pi) {
+            int32_t pos = 0, next_tok = -1;
+            float next_lp = 0.0f, logZ = 0.0f;
+            if (!in.read(reinterpret_cast<char *>(&pos), 4) ||
+                !in.read(reinterpret_cast<char *>(&next_tok), 4) ||
+                !in.read(reinterpret_cast<char *>(&next_lp), 4) ||
+                !in.read(reinterpret_cast<char *>(&logZ), 4)) {
+                res->error(format_error_response("truncated SLGP row header", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (eff_k && (!in.read(reinterpret_cast<char *>(tids.data()), (std::streamsize) (eff_k * 4)) ||
+                          !in.read(reinterpret_cast<char *>(tlps.data()), (std::streamsize) (eff_k * 4)))) {
+                res->error(format_error_response("truncated SLGP top_k", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (n_tgt && !in.read(reinterpret_cast<char *>(tgt_lps.data()), (std::streamsize) (n_tgt * 4))) {
+                res->error(format_error_response("truncated SLGP target_logps", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (next_tok >= 0) {
+                nll_sum += -(double) next_lp;
+                ++nll_count;
+            }
+            json want_ids = json::array();
+            json want_lps = json::array();
+            if (!req_targets.empty()) {
+                const auto & row_t = req_targets[std::min((size_t) pi, req_targets.size() - 1)];
+                for (int32_t tid : row_t) {
+                    auto it = file_tgt_idx.find(tid);
+                    if (it != file_tgt_idx.end()) {
+                        want_ids.push_back(tid);
+                        want_lps.push_back((double) tgt_lps[it->second]);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < eff_k; ++k) {
+                    want_ids.push_back(tids[k]);
+                    want_lps.push_back((double) tlps[k]);
+                }
+            }
+            // For KL0 (next_tok < 0), report argmax token_id and token_logprob from the scored distribution.
+            int32_t rep_tok = next_tok;
+            double rep_lp = (double) next_lp;
+            if (rep_tok < 0 && !want_ids.empty()) {
+                size_t best_i = 0;
+                for (size_t i = 1; i < want_lps.size(); ++i) {
+                    if (want_lps[i].get<double>() > want_lps[best_i].get<double>()) best_i = i;
+                }
+                rep_tok = want_ids[best_i].get<int32_t>();
+                rep_lp = want_lps[best_i].get<double>();
+            }
+            out_positions.push_back(json{
+                {"token_id", rep_tok},
+                {"token_logprob", rep_lp},
+                {"top_k_ids", std::move(want_ids)},
+                {"top_k_logprobs", std::move(want_lps)},
+            });
+        }
+        const double mean_nll = nll_count > 0 ? (nll_sum / (double) nll_count) : 0.0;
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        res->ok(json{
+            {"num_tokens", nll_count > 0 ? nll_count : (int) out_positions.size()},
+            {"mean_nll", mean_nll},
+            {"positions", std::move(out_positions)},
+            {"elapsed_ms", elapsed_ms},
+        });
+        return res;
+    };
+
+    http.get ("/v1/control_vectors",              ex_wrapper(get_control_vectors));
+    http.get ("/v1/diagnostics/info",             ex_wrapper(get_diagnostics_info));
+    http.post("/v1/diagnostics/control_vectors",  ex_wrapper(post_diagnostics_cvec_register));
+    http.del ("/v1/diagnostics/control_vectors/:name", ex_wrapper(delete_diagnostics_cvec));
+    http.post("/v1/diagnostics/capture",          ex_wrapper(post_diagnostics_capture));
+    http.post("/v1/diagnostics/logprobs",         ex_wrapper(post_diagnostics_logprobs));
 
     http.get ("/health",                  ex_wrapper(get_health));
     http.get ("/v1/health",               ex_wrapper(get_health));
