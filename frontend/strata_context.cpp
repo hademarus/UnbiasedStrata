@@ -3573,11 +3573,16 @@ void strata_context::init_routes(server_http_context & http) {
         std::fclose(tf);
         struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
 
-        const int apply_flag = want_cvec.has_value() ? 1 : 0;
+        const int lp_prompt_end = (!cont_str.empty() || !include_prompt_nll)
+                                      ? (int) std::max<size_t>(1, p_ids.size()) - 1
+                                      : -1;
+        const std::string cvec_arg = want_cvec.has_value()
+                                         ? (std::string("1:") + std::to_string(lp_prompt_end))
+                                         : std::string("0");
         const int eff_req_k = union_targets.empty() ? top_k : 0;
         const std::string pos_spec = join_i32_csv(positions);
         const std::string tgt_spec = union_targets.empty() ? std::string("none") : join_i32_csv(union_targets);
-        const std::string cmd = "INSPECT_LOGPROBS " + std::to_string(apply_flag) + " " + std::to_string(eff_req_k) + " " +
+        const std::string cmd = "INSPECT_LOGPROBS " + cvec_arg + " " + std::to_string(eff_req_k) + " " +
                                 pos_spec + " " + tgt_spec + " " + tmp_path + " | " + join_i32_csv(all_ids);
         std::string err;
         const bool ok = I->run_on_queue_thread([I, &want_cvec, &cmd](std::string & qerr) {

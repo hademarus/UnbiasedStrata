@@ -1,11 +1,13 @@
-// include/strata/core/glp_loader.hpp - GLP v1-v4 (GGUF v3) control vector loader for strata.
+// include/strata/core/glp_loader.hpp - GLP v1-v6 (GGUF v3) control vector loader for strata.
 //
-// Fail-closed loader supporting legacy llama.cpp control vectors and GLP spec versions 1-4:
+// Fail-closed loader supporting legacy llama.cpp control vectors and GLP spec versions 1-6:
 //   - glp.mode: project | add
 //   - glp.clamp (v4): none | relu
 //   - glp.stream_convention (v4): single | mean | per_stream | concat
 //   - glp.rank, glp.dir_scales, glp.layer_scales, glp.alpha_default, glp.orthonormal
 //   - probe.<L>[.<j>] + glp.layer_biases (v4 oblique/affine projection; biorthogonality <= 1e-3)
+//   - glp.apply_scope (v5): all | decode_only; glp.preserve_norm (v5)
+//   - glp.response_knee / glp.layer_knees, gate.<L> / glp.gate_*, mod.<L> / glp.mod_* (v6)
 //   - glp.content_sha256 / glp.probe_sha256 integrity checks
 //   - glp.orientation_margin (> 0 check) and experimental glp.clamp_tau / glp.layer_taus (>= 0)
 #pragma once
@@ -129,6 +131,18 @@ inline std::string trim(const std::string& s) {
     size_t b = s.size();
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
     return s.substr(a, b - a);
+}
+
+inline bool parse_single_layer_tensor_name(const std::string& name, const char* prefix, int& layer_out) {
+    const size_t plen = std::strlen(prefix);
+    if (name.rfind(prefix, 0) != 0) return false;
+    const std::string rest = name.substr(plen);
+    if (rest.empty() || rest.find('.') != std::string::npos) return false;
+    char* end = nullptr;
+    const long l = std::strtol(rest.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0' || l < 0) return false;
+    layer_out = (int) l;
+    return true;
 }
 
 inline bool parse_indexed_tensor_name(const std::string& name, const char* prefix, int& layer_out, int& dir_out) {
@@ -295,14 +309,23 @@ inline bool load_glp_file(const std::string& path,
         const strata::MetaValue* mv_ortho = f.get("glp.orthonormal");
         const strata::MetaValue* mv_csha  = f.get("glp.content_sha256");
         const strata::MetaValue* mv_psha  = f.get("glp.probe_sha256");
-        const strata::MetaValue* mv_pnorm = f.get("controlvector.preserve_norm");
-        if (mv_pnorm == nullptr) mv_pnorm = f.get("glp.preserve_norm");
-        const strata::MetaValue* mv_scope = f.get("controlvector.apply_scope");
-        if (mv_scope == nullptr) mv_scope = f.get("glp.apply_scope");
+        const strata::MetaValue* mv_pnorm_nat = f.get("glp.preserve_norm");
+        const strata::MetaValue* mv_pnorm_leg = f.get("controlvector.preserve_norm");
+        const strata::MetaValue* mv_scope_nat = f.get("glp.apply_scope");
+        const strata::MetaValue* mv_scope_leg = f.get("controlvector.apply_scope");
+        const strata::MetaValue* mv_rknee     = f.get("glp.response_knee");
+        const strata::MetaValue* mv_lknees    = f.get("glp.layer_knees");
+        const strata::MetaValue* mv_glayer    = f.get("glp.gate_layer");
+        const strata::MetaValue* mv_gbias     = f.get("glp.gate_bias");
+        const strata::MetaValue* mv_gbeta     = f.get("glp.gate_beta");
+        const strata::MetaValue* mv_gfloor    = f.get("glp.gate_floor");
+        const strata::MetaValue* mv_gceil     = f.get("glp.gate_ceil");
+        const strata::MetaValue* mv_mbeta     = f.get("glp.mod_beta");
+        const strata::MetaValue* mv_mbiases   = f.get("glp.mod_biases");
 
         const int spec_ver = mv_ver ? (int) mv_ver->u : 1;
-        if (spec_ver < 1 || spec_ver > 4) {
-            err = path + ": unsupported glp.spec_version " + std::to_string(spec_ver) + " (supported: 1..4)";
+        if (spec_ver < 1 || spec_ver > 6) {
+            err = path + ": unsupported glp.spec_version " + std::to_string(spec_ver) + " (supported: 1..6)";
             return false;
         }
 
@@ -360,14 +383,56 @@ inline bool load_glp_file(const std::string& path,
             clamp = opt.clamp_override;
         }
 
-        // Collect direction.* and probe.* tensors
+        // Collect direction.*, probe.*, gate.<L>, and mod.<L> tensors
         std::map<std::pair<int, int>, const strata::TensorInfo*> dirs;
         std::map<std::pair<int, int>, const strata::TensorInfo*> probes;
+        std::map<int, const strata::TensorInfo*> gates;
+        std::map<int, const strata::TensorInfo*> mods;
         uint64_t tensor_width = 0;
         int max_dir_idx = 0;
 
         for (const strata::TensorInfo& t : f.tensors()) {
             int l = 0, j = 0;
+            if (glp_detail::parse_single_layer_tensor_name(t.name, "gate.", l)) {
+                if (spec_ver < 6) {
+                    err = path + ": " + t.name + " requires glp.spec_version >= 6";
+                    return false;
+                }
+                if (t.type != 0) {
+                    err = path + ": " + t.name + " must be F32";
+                    return false;
+                }
+                if (l < 0 || l >= g.n_layers) {
+                    err = path + ": " + t.name + " exceeds model n_layers";
+                    return false;
+                }
+                gates[l] = &t;
+                continue;
+            }
+            if (t.name.rfind("gate.", 0) == 0) {
+                err = path + ": malformed gate tensor name '" + t.name + "'";
+                return false;
+            }
+            if (glp_detail::parse_single_layer_tensor_name(t.name, "mod.", l)) {
+                if (spec_ver < 6) {
+                    err = path + ": " + t.name + " requires glp.spec_version >= 6";
+                    return false;
+                }
+                if (mode != 0) {
+                    err = path + ": " + t.name + " requires glp.mode='project'";
+                    return false;
+                }
+                if (t.type != 0) {
+                    err = path + ": " + t.name + " must be F32";
+                    return false;
+                }
+                mods[l] = &t;
+                continue;
+            }
+            if (t.name.rfind("mod.", 0) == 0) {
+                err = path + ": malformed mod tensor name '" + t.name + "'";
+                return false;
+            }
             bool is_dir = glp_detail::parse_indexed_tensor_name(t.name, "direction.", l, j);
             bool is_prb = !is_dir && glp_detail::parse_indexed_tensor_name(t.name, "probe.", l, j);
             if (!is_dir && !is_prb) continue;
@@ -609,27 +674,185 @@ inline bool load_glp_file(const std::string& path,
             }
         }
 
+        // GLP v5: glp.preserve_norm & glp.apply_scope (with legacy controlvector.* conflict check)
         int preserve_norm = 0;
-        if (mv_pnorm != nullptr) {
-            if (mv_pnorm->type == strata::MetaType::BOOL) {
-                preserve_norm = mv_pnorm->u != 0 ? 1 : 0;
-            } else {
-                preserve_norm = mv_pnorm->num() != 0.0 ? 1 : 0;
+        int pn_nat = -1, pn_leg = -1;
+        if (mv_pnorm_nat != nullptr) {
+            if (spec_ver < 5) {
+                err = path + ": glp.preserve_norm requires glp.spec_version >= 5";
+                return false;
+            }
+            if (mv_pnorm_nat->type != strata::MetaType::BOOL) {
+                err = path + ": glp.preserve_norm must be bool";
+                return false;
+            }
+            pn_nat = mv_pnorm_nat->u != 0 ? 1 : 0;
+        }
+        if (mv_pnorm_leg != nullptr) {
+            pn_leg = (mv_pnorm_leg->type == strata::MetaType::BOOL)
+                         ? (mv_pnorm_leg->u != 0 ? 1 : 0)
+                         : (mv_pnorm_leg->num() != 0.0 ? 1 : 0);
+        }
+        if (pn_nat >= 0 && pn_leg >= 0 && pn_nat != pn_leg) {
+            err = path + ": conflicting glp.preserve_norm and controlvector.preserve_norm";
+            return false;
+        }
+        preserve_norm = (pn_nat >= 0) ? pn_nat : ((pn_leg >= 0) ? pn_leg : 0);
+        if (preserve_norm && mode != 0) {
+            err = path + ": glp.preserve_norm=true requires glp.mode='project'";
+            return false;
+        }
+
+        int apply_scope = strata::kernels::kCvecScopeAll;
+        int sc_nat = -1, sc_leg = -1;
+        auto parse_scope = [&](const strata::MetaValue* mv, const char* key, int& dst) -> bool {
+            if (mv->s == "all") { dst = strata::kernels::kCvecScopeAll; return true; }
+            if (mv->s == "decode_only") { dst = strata::kernels::kCvecScopeDecodeOnly; return true; }
+            err = path + ": unrecognized " + std::string(key) + " '" + mv->s + "'";
+            return false;
+        };
+        if (mv_scope_nat != nullptr) {
+            if (spec_ver < 5) {
+                err = path + ": glp.apply_scope requires glp.spec_version >= 5";
+                return false;
+            }
+            if (!parse_scope(mv_scope_nat, "glp.apply_scope", sc_nat)) return false;
+        }
+        if (mv_scope_leg != nullptr && !mv_scope_leg->s.empty()) {
+            if (!parse_scope(mv_scope_leg, "controlvector.apply_scope", sc_leg)) return false;
+        }
+        if (sc_nat >= 0 && sc_leg >= 0 && sc_nat != sc_leg) {
+            err = path + ": conflicting glp.apply_scope and controlvector.apply_scope";
+            return false;
+        }
+        apply_scope = (sc_nat >= 0) ? sc_nat : ((sc_leg >= 0) ? sc_leg : strata::kernels::kCvecScopeAll);
+
+        // GLP v6: response_knee, layer_knees, gate.*, mod.*
+        float response_knee = 0.0f;
+        if (mv_rknee != nullptr) {
+            if (spec_ver < 6 || mode != 0) {
+                err = path + ": glp.response_knee requires spec_version >= 6 and glp.mode='project'";
+                return false;
+            }
+            response_knee = (float) mv_rknee->num();
+            if (!std::isfinite(response_knee) || response_knee < 0.0f) {
+                err = path + ": glp.response_knee must be finite and >= 0";
+                return false;
             }
         }
-        int apply_scope = strata::kernels::kCvecScopeAll;
-        if (mv_scope != nullptr && !mv_scope->s.empty()) {
-            if (mv_scope->s == "all") {
-                apply_scope = strata::kernels::kCvecScopeAll;
-            } else if (mv_scope->s == "decode_only") {
-                apply_scope = strata::kernels::kCvecScopeDecodeOnly;
-            } else {
-                err = path + ": unrecognized apply_scope '" + mv_scope->s + "'";
+        std::map<int, float> layer_knees;
+        if (mv_lknees != nullptr && !mv_lknees->s.empty()) {
+            if (spec_ver < 6 || mode != 0) {
+                err = path + ": glp.layer_knees requires spec_version >= 6 and glp.mode='project'";
+                return false;
+            }
+            if (!glp_detail::parse_layer_scalar_map(mv_lknees->s, "glp.layer_knees", layer_knees, err)) return false;
+            for (const auto& [l, kv] : layer_knees) {
+                if (layers.find(l) == layers.end()) {
+                    err = path + ": glp.layer_knees references missing layer " + std::to_string(l);
+                    return false;
+                }
+                if (kv < 0.0f) {
+                    err = path + ": glp.layer_knees must be >= 0 at layer " + std::to_string(l);
+                    return false;
+                }
+            }
+        }
+
+        int declared_gate_layer = -1;
+        if (mv_glayer != nullptr) {
+            if (spec_ver < 6) {
+                err = path + ": glp.gate_layer requires glp.spec_version >= 6";
+                return false;
+            }
+            declared_gate_layer = (int) mv_glayer->u;
+        }
+        float gate_bias = 0.0f, gate_beta = 4.0f, gate_floor = 0.05f, gate_ceil = 0.95f;
+        if (mv_gbias != nullptr) {
+            if (spec_ver < 6) { err = path + ": glp.gate_bias requires spec_version >= 6"; return false; }
+            gate_bias = (float) mv_gbias->num();
+            if (!std::isfinite(gate_bias)) { err = path + ": non-finite glp.gate_bias"; return false; }
+        }
+        if (mv_gbeta != nullptr) {
+            if (spec_ver < 6) { err = path + ": glp.gate_beta requires spec_version >= 6"; return false; }
+            gate_beta = (float) mv_gbeta->num();
+            if (!std::isfinite(gate_beta)) { err = path + ": non-finite glp.gate_beta"; return false; }
+        }
+        if (mv_gfloor != nullptr) {
+            if (spec_ver < 6) { err = path + ": glp.gate_floor requires spec_version >= 6"; return false; }
+            gate_floor = (float) mv_gfloor->num();
+            if (!std::isfinite(gate_floor) || gate_floor < 0.0f || gate_floor > 1.0f) {
+                err = path + ": glp.gate_floor must be in [0, 1]"; return false;
+            }
+        }
+        if (mv_gceil != nullptr) {
+            if (spec_ver < 6) { err = path + ": glp.gate_ceil requires spec_version >= 6"; return false; }
+            gate_ceil = (float) mv_gceil->num();
+            if (!std::isfinite(gate_ceil) || gate_ceil < 0.0f || gate_ceil > 1.0f) {
+                err = path + ": glp.gate_ceil must be in [0, 1]"; return false;
+            }
+        }
+        if (gate_ceil < gate_floor) {
+            err = path + ": glp.gate_ceil < glp.gate_floor";
+            return false;
+        }
+        if (gates.size() > 1) {
+            err = path + ": at most one gate.<L> tensor is supported";
+            return false;
+        }
+        if (declared_gate_layer >= 0 && gates.empty()) {
+            err = path + ": glp.gate_layer declared without matching gate.<L> tensor";
+            return false;
+        }
+        int gate_layer = -1;
+        if (gates.size() == 1) {
+            gate_layer = gates.begin()->first;
+            const strata::TensorInfo* gti = gates.begin()->second;
+            if (declared_gate_layer >= 0 && gate_layer != declared_gate_layer) {
+                err = path + ": gate.<L> layer does not match glp.gate_layer";
+                return false;
+            }
+            if (gti->elements() != expected_width) {
+                err = path + ": gate." + std::to_string(gate_layer) + " width mismatch";
                 return false;
             }
         }
 
-        // Build CvecV5Payload
+        float mod_beta = 1.0f;
+        if (mv_mbeta != nullptr) {
+            if (spec_ver < 6 || mode != 0) {
+                err = path + ": glp.mod_beta requires spec_version >= 6 and glp.mode='project'";
+                return false;
+            }
+            mod_beta = (float) mv_mbeta->num();
+            if (!std::isfinite(mod_beta)) { err = path + ": non-finite glp.mod_beta"; return false; }
+        }
+        std::map<int, float> mod_biases;
+        if (mv_mbiases != nullptr && !mv_mbiases->s.empty()) {
+            if (spec_ver < 6 || mode != 0) {
+                err = path + ": glp.mod_biases requires spec_version >= 6 and glp.mode='project'";
+                return false;
+            }
+            if (!glp_detail::parse_layer_scalar_map(mv_mbiases->s, "glp.mod_biases", mod_biases, err)) return false;
+            for (const auto& [l, _] : mod_biases) {
+                if (layers.find(l) == layers.end()) {
+                    err = path + ": glp.mod_biases references missing layer " + std::to_string(l);
+                    return false;
+                }
+            }
+        }
+        for (const auto& [ml, mti] : mods) {
+            if (layers.find(ml) == layers.end()) {
+                err = path + ": mod." + std::to_string(ml) + " references layer not in direction.*";
+                return false;
+            }
+            if (mti->elements() != expected_width) {
+                err = path + ": mod." + std::to_string(ml) + " width mismatch";
+                return false;
+            }
+        }
+
+        // Build CvecV5Payload (GLP v1-v6)
         const int64_t L = g.n_layers;
         const size_t W = (size_t) expected_width;
         out = strata::kernels::CvecV5Payload{};
@@ -649,6 +872,59 @@ inline bool load_glp_file(const std::string& path,
         out.scale.assign((size_t) L * (size_t) rank, 0.0f);
         if (!layer_biases.empty()) out.bias.assign((size_t) L * (size_t) rank, 0.0f);
         if (global_tau > 0.0f || !layer_taus.empty()) out.tau.assign((size_t) L * (size_t) rank, 0.0f);
+        if (response_knee > 0.0f || !layer_knees.empty()) {
+            out.knee.assign((size_t) L, response_knee);
+            for (const auto& [kl, kv] : layer_knees) {
+                if (kl >= 0 && kl < L) out.knee[(size_t) kl] = kv;
+            }
+        }
+        if (gate_layer >= 0) {
+            const float* g_src = reinterpret_cast<const float*>(f.tensor_data(*gates[gate_layer]));
+            double gn2 = 0.0;
+            for (size_t i = 0; i < W; ++i) {
+                if (!std::isfinite(g_src[i])) {
+                    err = path + ": non-finite value in gate." + std::to_string(gate_layer);
+                    return false;
+                }
+                gn2 += (double) g_src[i] * (double) g_src[i];
+            }
+            if (gn2 <= 0.0) {
+                err = path + ": zero gate vector at layer " + std::to_string(gate_layer);
+                return false;
+            }
+            out.has_gate   = 1;
+            out.gate_layer = gate_layer;
+            out.gate_vec.assign(g_src, g_src + W);
+            out.gate_bias  = gate_bias;
+            out.gate_beta  = gate_beta;
+            out.gate_floor = gate_floor;
+            out.gate_ceil  = gate_ceil;
+        }
+        if (!mods.empty()) {
+            out.mod_vec.assign((size_t) L * W, 0.0f);
+            out.mod_bias.assign((size_t) L, 0.0f);
+            out.has_mod_layer.assign((size_t) L, 0);
+            out.mod_beta = mod_beta;
+            for (const auto& [ml, mti] : mods) {
+                if (ml < out.first || ml > out.last || ml < 0 || ml >= L) continue;
+                const float* m_src = reinterpret_cast<const float*>(f.tensor_data(*mti));
+                double mn2 = 0.0;
+                for (size_t i = 0; i < W; ++i) {
+                    if (!std::isfinite(m_src[i])) {
+                        err = path + ": non-finite value in mod." + std::to_string(ml);
+                        return false;
+                    }
+                    mn2 += (double) m_src[i] * (double) m_src[i];
+                }
+                if (mn2 <= 0.0) {
+                    err = path + ": zero mod vector at layer " + std::to_string(ml);
+                    return false;
+                }
+                std::memcpy(out.mod_vec.data() + (size_t) ml * W, m_src, W * sizeof(float));
+                out.mod_bias[(size_t) ml] = mod_biases.count(ml) ? mod_biases[ml] : 0.0f;
+                out.has_mod_layer[(size_t) ml] = 1;
+            }
+        }
 
         int active_layers = 0;
         double max_biorth_err = 0.0;
@@ -761,8 +1037,8 @@ inline bool load_glp_file(const std::string& path,
                          max_probe_norm, path.c_str());
         }
 
-        // Full runtime operator digest (GLP v4 Conformance Item 16)
-        SessionIdentityBuilder b(0x474C5035ull); // "GLP5"
+        // Full runtime operator digest (GLP Conformance Item 16, v1-v6)
+        SessionIdentityBuilder b(0x474C5036ull); // "GLP6"
         b.i64("spec_version", spec_ver);
         b.i64("mode", mode);
         b.i64("clamp", clamp);
@@ -775,6 +1051,19 @@ inline bool load_glp_file(const std::string& path,
         b.bytes("scale", out.scale.data(), out.scale.size() * sizeof(float));
         if (!out.bias.empty()) b.bytes("bias", out.bias.data(), out.bias.size() * sizeof(float));
         if (!out.tau.empty()) b.bytes("tau", out.tau.data(), out.tau.size() * sizeof(float));
+        if (!out.knee.empty()) b.bytes("knee", out.knee.data(), out.knee.size() * sizeof(float));
+        if (out.has_gate) {
+            b.i64("gate_layer", out.gate_layer);
+            b.bytes("gate_vec", out.gate_vec.data(), out.gate_vec.size() * sizeof(float));
+            const float gparams[4] = {out.gate_bias, out.gate_beta, out.gate_floor, out.gate_ceil};
+            b.bytes("gate_params", gparams, sizeof(gparams));
+        }
+        if (!out.mod_vec.empty()) {
+            b.bytes("mod_vec", out.mod_vec.data(), out.mod_vec.size() * sizeof(float));
+            b.bytes("mod_bias", out.mod_bias.data(), out.mod_bias.size() * sizeof(float));
+            b.bytes("has_mod", out.has_mod_layer.data(), out.has_mod_layer.size() * sizeof(int));
+            b.bytes("mod_beta", &out.mod_beta, sizeof(float));
+        }
         digest = b.digest();
         if (digest == 0) digest = 1;
 
@@ -785,6 +1074,9 @@ inline bool load_glp_file(const std::string& path,
                   (has_probes ? ":oblique" : "") +
                   (preserve_norm ? ":pn" : "") +
                   (apply_scope == strata::kernels::kCvecScopeDecodeOnly ? ":decode_only" : "") +
+                  (!out.knee.empty() ? ":knee" : "") +
+                  (out.has_gate ? (":gate" + std::to_string(out.gate_layer)) : "") +
+                  (!out.mod_vec.empty() ? ":mod" : "") +
                   ":r" + std::to_string(rank) +
                   ":" + std::to_string(out.first) + "-" + std::to_string(out.last);
         return true;

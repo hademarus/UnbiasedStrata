@@ -11594,7 +11594,13 @@ int main(int argc, char** argv) {
                                     } guard{sp, saved_on_chunk, restore_cvec, inspect_refill, rerr};
 
                                     if (strata::kernels::cvec().loaded()) {
-                                        strata::kernels::cvec_set_enabled(cvec_flag != 0 && strata::kernels::cvec().active());
+                                        const bool en = cvec_flag != 0 && strata::kernels::cvec().active();
+                                        strata::kernels::cvec_set_enabled(en);
+                                        if (en) {
+                                            const int p_end = (int) std::max<int64_t>(0, seq_n - 1);
+                                            const int sfp = (strata::kernels::cvec().apply_scope == strata::kernels::kCvecScopeDecodeOnly) ? p_end : 0;
+                                            strata::kernels::cvec_begin_request(sfp, p_end);
+                                        }
                                     }
                                     strata::core::session_zero(ss, g, nullptr, main_cs);
                                     cudaStreamSynchronize(main_stream);
@@ -11633,9 +11639,21 @@ int main(int argc, char** argv) {
                                 }
                             } else {
                                 std::istringstream iss(head_s);
-                                int cvec_flag = 0, top_k = 64;
+                                std::string cvec_arg;
+                                int top_k = 64;
                                 std::string pos_s, tgt_s, out_path;
-                                iss >> cvec_flag >> top_k >> pos_s >> tgt_s;
+                                iss >> cvec_arg >> top_k >> pos_s >> tgt_s;
+                                int cvec_flag = 0;
+                                int lp_prompt_end = -2;
+                                {
+                                    const size_t colon = cvec_arg.find(':');
+                                    if (colon != std::string::npos) {
+                                        cvec_flag = std::atoi(cvec_arg.substr(0, colon).c_str());
+                                        lp_prompt_end = std::atoi(cvec_arg.substr(colon + 1).c_str());
+                                    } else {
+                                        cvec_flag = std::atoi(cvec_arg.c_str());
+                                    }
+                                }
                                 std::getline(iss, out_path);
                                 out_path = strata::core::glp_detail::trim(out_path);
                                 std::vector<int32_t> req_pos;
@@ -11672,7 +11690,17 @@ int main(int argc, char** argv) {
                                     for (int64_t tid : tgt_raw) tgt_ids.push_back((int32_t) tid);
 
                                     if (strata::kernels::cvec().loaded()) {
-                                        strata::kernels::cvec_set_enabled(cvec_flag != 0 && strata::kernels::cvec().active());
+                                        const bool en = cvec_flag != 0 && strata::kernels::cvec().active();
+                                        strata::kernels::cvec_set_enabled(en);
+                                        if (en) {
+                                            int eff_pe = lp_prompt_end;
+                                            if (eff_pe == -2) {
+                                                eff_pe = (req_pos.size() == 1 && req_pos[0] == seq_n - 1) ? (int) (seq_n - 1) : -1;
+                                            }
+                                            const int sfp = (strata::kernels::cvec().apply_scope == strata::kernels::kCvecScopeDecodeOnly && eff_pe >= 0) ? eff_pe : 0;
+                                            const int gep = (eff_pe >= 0) ? eff_pe : (int) std::max<int64_t>(0, seq_n - 1);
+                                            strata::kernels::cvec_begin_request(sfp, gep);
+                                        }
                                     }
                                     strata::core::session_zero(ss, g, nullptr, main_cs);
                                     cudaStreamSynchronize(main_stream);
@@ -12657,7 +12685,14 @@ int main(int argc, char** argv) {
                 checks.clear();
                 cvec_cached = want_cvec;
             }
-            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+            if (strata::kernels::cvec().loaded()) {
+                strata::kernels::cvec_set_enabled(want_cvec);
+                if (want_cvec) {
+                    const int p_end = (int) std::max<int64_t>(0, n - 1);
+                    const int sfp = (strata::kernels::cvec().apply_scope == strata::kernels::kCvecScopeDecodeOnly) ? p_end : 0;
+                    strata::kernels::cvec_begin_request(sfp, p_end);
+                }
+            }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
@@ -15376,6 +15411,11 @@ int main(int argc, char** argv) {
             kvg_started = true;
             kvg_start(xcache.slots());
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
+        }
+        if (strata::kernels::cvec().loaded() && strata::kernels::cvec_enabled()) {
+            const int p_end = (int) std::max<int64_t>(0, n_prompt - 1);
+            const int sfp = (strata::kernels::cvec().apply_scope == strata::kernels::kCvecScopeDecodeOnly) ? p_end : 0;
+            strata::kernels::cvec_begin_request(sfp, p_end);
         }
         const Clock::time_point tp0 = Clock::now();
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {

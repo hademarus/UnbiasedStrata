@@ -305,6 +305,122 @@ int main() {
         check(worst_norm_err < 1e-5, "preserve_norm restores pre-projection L2 norm");
     }
 
+    // ---- 6. GLP v5 T-1 decode_only boundary + GLP v6 gate, response_knee & per-token mod
+    std::printf("glp v5/v6 decode_only T-1 + gate + response_knee + mod\n");
+    {
+        k::CvecV5Payload p;
+        p.n_layers      = L;
+        p.n_embd        = N;
+        p.hc            = HC;
+        p.mode          = 0;
+        p.clamp         = k::kCvecClampRelu;
+        p.stream_conv   = k::kCvecStreamConcat;
+        p.rank          = 1;
+        p.preserve_norm = 1;
+        p.apply_scope   = k::kCvecScopeDecodeOnly;
+        p.first         = 4;
+        p.last          = 44;
+        p.dir.assign((size_t) (L * D), 0.0f);
+        p.probe.assign((size_t) (L * D), 0.0f);
+        p.scale.assign((size_t) L, 0.0f);
+        p.bias.assign((size_t) L, 0.0f);
+        p.tau.assign((size_t) L, 0.0f);
+        p.knee.assign((size_t) L, 0.0f);
+        p.has_gate   = 1;
+        p.gate_layer = (int) kLayer;
+        p.gate_vec.assign((size_t) D, 0.0f);
+        p.gate_beta  = 3.0f;
+        p.gate_floor = 0.05f;
+        p.gate_ceil  = 0.95f;
+        p.mod_vec.assign((size_t) (L * D), 0.0f);
+        p.mod_bias.assign((size_t) L, 0.0f);
+        p.has_mod_layer.assign((size_t) L, 0);
+        p.mod_beta = 2.0f;
+
+        std::vector<double> v(D), u(D), gv(D), mv(D);
+        double vn2 = 0.0, gn2 = 0.0, mn2 = 0.0;
+        for (int64_t j = 0; j < D; ++j) {
+            v[j] = nd(rng); vn2 += v[j] * v[j];
+            gv[j] = nd(rng); gn2 += gv[j] * gv[j];
+            mv[j] = nd(rng); mn2 += mv[j] * mv[j];
+        }
+        for (int64_t j = 0; j < D; ++j) {
+            v[j] /= std::sqrt(vn2);
+            gv[j] /= std::sqrt(gn2);
+            mv[j] /= std::sqrt(mn2);
+        }
+        double uv = 0.0;
+        for (int64_t j = 0; j < D; ++j) { u[j] = nd(rng); uv += u[j] * v[j]; }
+        double un2 = 0.0;
+        for (int64_t j = 0; j < D; ++j) { u[j] -= uv * v[j]; un2 += u[j] * u[j]; }
+        for (int64_t j = 0; j < D; ++j) {
+            p.dir[(size_t) (kLayer * D + j)]     = (float) v[j];
+            p.probe[(size_t) (kLayer * D + j)]   = (float) (v[j] + 0.5 * u[j] / std::sqrt(un2));
+            p.gate_vec[(size_t) j]               = (float) gv[j];
+            p.mod_vec[(size_t) (kLayer * D + j)] = (float) mv[j];
+        }
+        p.scale[(size_t) kLayer]         = 1.4f;
+        p.bias[(size_t) kLayer]          = -3.0f;
+        p.knee[(size_t) kLayer]          = 0.75f;
+        p.mod_bias[(size_t) kLayer]      = -0.1f;
+        p.has_mod_layer[(size_t) kLayer] = 1;
+
+        // Set gate_bias so token T-1 produces a partial sigmoid g in (0.05, 0.95)
+        double gdot_last = 0.0;
+        for (int64_t j = 0; j < D; ++j) gdot_last += (double) R[(size_t) ((T - 1) * D + j)] * (double) p.gate_vec[(size_t) j];
+        p.gate_bias = (float) (gdot_last - 0.15);
+
+        if (!k::cvec_upload_v5(p, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+
+        // Test A: Prefill chunk pos0=0..T-1 with decode_only boundary at T-1 and gate_eval_pos at T-1
+        k::cvec_begin_request(/*steer_from_pos*/ (int) (T - 1), /*gate_eval_pos*/ (int) (T - 1));
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr, /*is_prefill*/ true, /*pos0*/ 0);
+        ck(cudaDeviceSynchronize(), "v6 prefill gate+knee+mod+decode_only");
+        const auto got = down(dR, R.size());
+
+        // Tokens 0..T-2 MUST be bitwise unchanged!
+        const bool prefill_untouched = (std::memcmp(got.data(), R.data(), (size_t) ((T - 1) * D) * 4) == 0);
+        check(prefill_untouched, "v5 decode_only leaves 0..T-2 bitwise stock in prefill");
+
+        // Token T-1 MUST match exact double-precision host reference (gate-before-steer + knee + mod + PN)
+        const double g_ref = 1.0 / (1.0 + std::exp(-3.0 * (gdot_last - (double) p.gate_bias)));
+        const float* h = R.data() + (T - 1) * D;
+        const float* g_out = got.data() + (T - 1) * D;
+        double mdot = 0.0, wdot = 0.0, nb2 = 0.0;
+        for (int64_t j = 0; j < D; ++j) {
+            mdot += (double) h[j] * (double) p.mod_vec[(size_t) (kLayer * D + j)];
+            wdot += (double) h[j] * (double) p.probe[(size_t) (kLayer * D + j)];
+            nb2  += (double) h[j] * (double) h[j];
+        }
+        const double m_ref = 1.0 / (1.0 + std::exp(-2.0 * (mdot - (double) p.mod_bias[(size_t) kLayer])));
+        double c_ref = std::fmax(0.0, wdot - (double) p.bias[(size_t) kLayer]);
+        if (c_ref > 0.0) c_ref = c_ref * (c_ref / (c_ref + (double) p.knee[(size_t) kLayer]));
+        const double eff = c_ref * (double) p.scale[(size_t) kLayer] * g_ref * m_ref;
+        std::vector<double> ref(D);
+        double r2 = 0.0;
+        for (int64_t j = 0; j < D; ++j) {
+            ref[j] = (double) h[j] - eff * (double) p.dir[(size_t) (kLayer * D + j)];
+            r2 += ref[j] * ref[j];
+        }
+        const double sc = std::sqrt(nb2 / r2);
+        double worst = 0.0;
+        for (int64_t j = 0; j < D; ++j) worst = std::fmax(worst, std::fabs((double) g_out[j] - ref[j] * sc));
+        std::printf("    v6 g=%.4f, m=%.4f, max |err| %.3g\n", g_ref, m_ref, worst);
+        check(g_ref > 0.05 && g_ref < 0.95 && eff > 0.0, "v6 partial gate + knee + mod active on T-1");
+        check(worst < 1e-3, "v6 gate+knee+mod+oblique+PN matches host reference");
+
+        // Test B: Gate < gate_floor snaps to 0.0 -> bitwise stock output on ALL tokens!
+        p.gate_bias = (float) (gdot_last + 20.0);
+        if (!k::cvec_upload_v5(p, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        k::cvec_begin_request(0, (int) (T - 1));
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr, /*is_prefill*/ true, /*pos0*/ 0);
+        ck(cudaDeviceSynchronize(), "v6 gate floor bypass");
+        check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0,
+              "v6 gate < gate_floor snaps to 0.0 (bitwise stock)");
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
