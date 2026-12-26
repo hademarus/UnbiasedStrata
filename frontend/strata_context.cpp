@@ -3138,7 +3138,12 @@ void strata_context::init_routes(server_http_context & http) {
             {"num_streams", num_streams},
             {"kv_cache_quant", kv_quant},
             {"context_length", I->n_ctx},
-            {"supported_sites", json::array({"residual_stream_post_layer"})},
+            {"supported_sites", json::array({
+                "residual_stream_post_layer",
+                "attn_out_pre_residual",
+                "ffn_out_pre_residual",
+                "router_logits",
+            })},
             {"supported_stream_modes", stream_modes},
             {"chat_template_sha256", tmpl_sha},
             {"chat_template", tmpl},
@@ -3266,13 +3271,23 @@ void strata_context::init_routes(server_http_context & http) {
             return res;
         }
         const bool tokenized = json_value(body, "tokenized", false);
-        std::string site_name = "residual_stream_post_layer";
+        std::vector<std::pair<std::string, int>> req_sites;
         if (body.contains("sites") && body.at("sites").is_array() && !body.at("sites").empty()) {
-            site_name = body.at("sites")[0].get<std::string>();
-            if (site_name != "residual_stream_post_layer") {
-                res->error(format_error_response("unsupported hook site '" + site_name + "'", ERROR_TYPE_INVALID_REQUEST));
-                return res;
+            for (const auto & sv : body.at("sites")) {
+                const std::string sn = sv.get<std::string>();
+                int sid = -1;
+                if (sn == "residual_stream_post_layer") sid = 0;
+                else if (sn == "attn_out_pre_residual") sid = 1;
+                else if (sn == "ffn_out_pre_residual") sid = 2;
+                else if (sn == "router_logits") sid = 3;
+                if (sid < 0) {
+                    res->error(format_error_response("unsupported hook site '" + sn + "'", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                req_sites.emplace_back(sn, sid);
             }
+        } else {
+            req_sites.emplace_back("residual_stream_post_layer", 0);
         }
         const std::string stream_mode = json_value(body, "stream_mode", std::string("mean"));
         if (stream_mode != "concat" && stream_mode != "mean" && stream_mode != "per_stream" && stream_mode != "single") {
@@ -3374,89 +3389,98 @@ void strata_context::init_routes(server_http_context & http) {
                 single_pos = true;
             }
 
-            std::string tmp_path;
-            std::FILE * tf = open_unique_temp_file("unbiased-strata-cap-", tmp_path);
-            if (tf == nullptr) {
-                res->error(format_error_response("cannot create temporary capture file", ERROR_TYPE_SERVER));
-                return res;
-            }
-            std::fclose(tf);
-            struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
+            for (const auto & [site_name, site_id] : req_sites) {
+                std::string tmp_path;
+                std::FILE * tf = open_unique_temp_file("unbiased-strata-cap-", tmp_path);
+                if (tf == nullptr) {
+                    res->error(format_error_response("cannot create temporary capture file", ERROR_TYPE_SERVER));
+                    return res;
+                }
+                std::fclose(tf);
+                struct Cleanup { std::string p; ~Cleanup() { remove_file_quiet(p); } } cleanup{tmp_path};
 
-            const int apply_flag = want_cvec.has_value() ? 1 : 0;
-            const std::string cmd = "INSPECT_ACTS " + std::to_string(apply_flag) + " " + layers_spec + " " +
-                                    pos_spec + " " + tmp_path + " | " + join_i32_csv(ids);
-            std::string err;
-            const bool ok = I->run_on_queue_thread([I, &want_cvec, &cmd](std::string & qerr) {
-                if (!I->ensure_engine_cvec_on_queue(want_cvec, qerr)) return false;
-                std::string reply;
-                return I->engine.command(cmd, "INSPECT", reply, qerr, 300000);
-            }, err);
-            if (!ok) {
-                res->error(format_error_response(err, ERROR_TYPE_SERVER));
-                return res;
-            }
+                const int apply_flag = want_cvec.has_value() ? 1 : 0;
+                const std::string flag_arg = site_id == 0
+                    ? std::to_string(apply_flag)
+                    : (std::to_string(apply_flag) + ":" + std::to_string(site_id));
+                const std::string cmd = "INSPECT_ACTS " + flag_arg + " " + layers_spec + " " +
+                                        pos_spec + " " + tmp_path + " | " + join_i32_csv(ids);
+                std::string err;
+                const bool ok = I->run_on_queue_thread([I, &want_cvec, &cmd](std::string & qerr) {
+                    if (!I->ensure_engine_cvec_on_queue(want_cvec, qerr)) return false;
+                    std::string reply;
+                    return I->engine.command(cmd, "INSPECT", reply, qerr, 300000);
+                }, err);
+                if (!ok) {
+                    res->error(format_error_response(err, ERROR_TYPE_SERVER));
+                    return res;
+                }
 
-            std::ifstream in(tmp_path, std::ios::binary);
-            char magic[4] = {};
-            uint32_t hdr[5] = {};
-            if (!in.read(magic, 4) || std::memcmp(magic, "SACT", 4) != 0 ||
-                !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
-                res->error(format_error_response("malformed SACT file from engine", ERROR_TYPE_SERVER));
-                return res;
-            }
-            const uint32_t n_layers = hdr[1], n_pos = hdr[2], hc = hdr[3], n_embd = hdr[4];
-            std::vector<int32_t> layers(n_layers), positions(n_pos);
-            if (n_layers && !in.read(reinterpret_cast<char *>(layers.data()), (std::streamsize) (n_layers * 4))) {
-                res->error(format_error_response("truncated SACT layers", ERROR_TYPE_SERVER));
-                return res;
-            }
-            if (n_pos && !in.read(reinterpret_cast<char *>(positions.data()), (std::streamsize) (n_pos * 4))) {
-                res->error(format_error_response("truncated SACT positions", ERROR_TYPE_SERVER));
-                return res;
-            }
-            const size_t total_f = (size_t) n_layers * (size_t) n_pos * (size_t) hc * (size_t) n_embd;
-            std::vector<float> buf(total_f);
-            if (total_f && !in.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) (total_f * sizeof(float)))) {
-                res->error(format_error_response("truncated SACT payload", ERROR_TYPE_SERVER));
-                return res;
-            }
+                std::ifstream in(tmp_path, std::ios::binary);
+                char magic[4] = {};
+                uint32_t hdr[5] = {};
+                if (!in.read(magic, 4) || std::memcmp(magic, "SACT", 4) != 0 ||
+                    !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+                    res->error(format_error_response("malformed SACT file from engine", ERROR_TYPE_SERVER));
+                    return res;
+                }
+                const uint32_t n_layers = hdr[1], n_pos = hdr[2], hc = hdr[3], n_embd = hdr[4];
+                std::vector<int32_t> layers(n_layers), positions(n_pos);
+                if (n_layers && !in.read(reinterpret_cast<char *>(layers.data()), (std::streamsize) (n_layers * 4))) {
+                    res->error(format_error_response("truncated SACT layers", ERROR_TYPE_SERVER));
+                    return res;
+                }
+                if (n_pos && !in.read(reinterpret_cast<char *>(positions.data()), (std::streamsize) (n_pos * 4))) {
+                    res->error(format_error_response("truncated SACT positions", ERROR_TYPE_SERVER));
+                    return res;
+                }
+                const size_t total_f = (size_t) n_layers * (size_t) n_pos * (size_t) hc * (size_t) n_embd;
+                std::vector<float> buf(total_f);
+                if (total_f && !in.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) (total_f * sizeof(float)))) {
+                    res->error(format_error_response("truncated SACT payload", ERROR_TYPE_SERVER));
+                    return res;
+                }
 
-            for (uint32_t li = 0; li < n_layers; ++li) {
-                SafetensorsEntry e;
-                e.name = "p" + std::to_string(p_idx) + ".layer." + std::to_string(layers[li]) + "." + site_name;
-                const float * lptr = buf.data() + (size_t) li * (size_t) n_pos * (size_t) hc * (size_t) n_embd;
-                if (stream_mode == "concat") {
-                    const size_t w = (size_t) hc * (size_t) n_embd;
-                    e.shape = single_pos ? std::vector<size_t>{w} : std::vector<size_t>{(size_t) n_pos, w};
-                    e.data.assign(lptr, lptr + (size_t) n_pos * w);
-                } else if (stream_mode == "per_stream") {
-                    e.shape = single_pos
-                        ? std::vector<size_t>{(size_t) hc, (size_t) n_embd}
-                        : std::vector<size_t>{(size_t) n_pos, (size_t) hc, (size_t) n_embd};
-                    e.data.assign(lptr, lptr + (size_t) n_pos * (size_t) hc * (size_t) n_embd);
-                } else if (stream_mode == "single") {
-                    e.shape = single_pos ? std::vector<size_t>{(size_t) n_embd} : std::vector<size_t>{(size_t) n_pos, (size_t) n_embd};
-                    e.data.resize((size_t) n_pos * (size_t) n_embd);
-                    for (uint32_t pi = 0; pi < n_pos; ++pi) {
-                        const float * src_p = lptr + (size_t) pi * (size_t) hc * (size_t) n_embd;
-                        std::memcpy(e.data.data() + (size_t) pi * (size_t) n_embd, src_p, (size_t) n_embd * sizeof(float));
-                    }
-                } else { // mean
-                    e.shape = single_pos ? std::vector<size_t>{(size_t) n_embd} : std::vector<size_t>{(size_t) n_pos, (size_t) n_embd};
-                    e.data.resize((size_t) n_pos * (size_t) n_embd, 0.0f);
-                    const double inv_hc = 1.0 / (double) std::max<uint32_t>(1, hc);
-                    for (uint32_t pi = 0; pi < n_pos; ++pi) {
-                        const float * src_p = lptr + (size_t) pi * (size_t) hc * (size_t) n_embd;
-                        float * dst_p = e.data.data() + (size_t) pi * (size_t) n_embd;
-                        for (uint32_t d = 0; d < n_embd; ++d) {
-                            double acc = 0.0;
-                            for (uint32_t s = 0; s < hc; ++s) acc += (double) src_p[(size_t) s * (size_t) n_embd + d];
-                            dst_p[d] = (float) (acc * inv_hc);
+                for (uint32_t li = 0; li < n_layers; ++li) {
+                    SafetensorsEntry e;
+                    e.name = "p" + std::to_string(p_idx) + ".layer." + std::to_string(layers[li]) + "." + site_name;
+                    const float * lptr = buf.data() + (size_t) li * (size_t) n_pos * (size_t) hc * (size_t) n_embd;
+                    if (site_id != 0) {
+                        const size_t w = (size_t) n_embd;
+                        e.shape = single_pos ? std::vector<size_t>{w} : std::vector<size_t>{(size_t) n_pos, w};
+                        e.data.assign(lptr, lptr + (size_t) n_pos * w);
+                    } else if (stream_mode == "concat") {
+                        const size_t w = (size_t) hc * (size_t) n_embd;
+                        e.shape = single_pos ? std::vector<size_t>{w} : std::vector<size_t>{(size_t) n_pos, w};
+                        e.data.assign(lptr, lptr + (size_t) n_pos * w);
+                    } else if (stream_mode == "per_stream") {
+                        e.shape = single_pos
+                            ? std::vector<size_t>{(size_t) hc, (size_t) n_embd}
+                            : std::vector<size_t>{(size_t) n_pos, (size_t) hc, (size_t) n_embd};
+                        e.data.assign(lptr, lptr + (size_t) n_pos * (size_t) hc * (size_t) n_embd);
+                    } else if (stream_mode == "single") {
+                        e.shape = single_pos ? std::vector<size_t>{(size_t) n_embd} : std::vector<size_t>{(size_t) n_pos, (size_t) n_embd};
+                        e.data.resize((size_t) n_pos * (size_t) n_embd);
+                        for (uint32_t pi = 0; pi < n_pos; ++pi) {
+                            const float * src_p = lptr + (size_t) pi * (size_t) hc * (size_t) n_embd;
+                            std::memcpy(e.data.data() + (size_t) pi * (size_t) n_embd, src_p, (size_t) n_embd * sizeof(float));
+                        }
+                    } else { // mean
+                        e.shape = single_pos ? std::vector<size_t>{(size_t) n_embd} : std::vector<size_t>{(size_t) n_pos, (size_t) n_embd};
+                        e.data.resize((size_t) n_pos * (size_t) n_embd, 0.0f);
+                        const double inv_hc = 1.0 / (double) std::max<uint32_t>(1, hc);
+                        for (uint32_t pi = 0; pi < n_pos; ++pi) {
+                            const float * src_p = lptr + (size_t) pi * (size_t) hc * (size_t) n_embd;
+                            float * dst_p = e.data.data() + (size_t) pi * (size_t) n_embd;
+                            for (uint32_t d = 0; d < n_embd; ++d) {
+                                double acc = 0.0;
+                                for (uint32_t s = 0; s < hc; ++s) acc += (double) src_p[(size_t) s * (size_t) n_embd + d];
+                                dst_p[d] = (float) (acc * inv_hc);
+                            }
                         }
                     }
+                    entries.push_back(std::move(e));
                 }
-                entries.push_back(std::move(e));
             }
         }
 

@@ -289,7 +289,8 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
                                int64_t inj_ld,
                                int write,
                                int is_prefill,
-                               int64_t pos0) {
+                               int64_t pos0,
+                               int target_site) {
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld;
 
@@ -307,7 +308,7 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
         }
     }
 
-    // Step 2: uniform bypass, decode-time gate latch, and apply_scope check.
+    // Step 2: uniform bypass, decode-time gate latch, hook-site check, and apply_scope check.
     const int on = cfg->on;
     const int rank = cfg->rank;
     if (on == 0 || rank <= 0) return;
@@ -315,8 +316,9 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
     __shared__ float smem[THREADS / 32];
     __shared__ double smem_d[THREADS / 32];
 
-    // Single-token decode (CUDA-graph-safe): evaluate prompt-latched gate BEFORE steering gate_layer.
-    if (gridDim.y == 1 && cfg->has_gate != 0 && cfg->gate_latched == 0 && (int) layer == cfg->gate_layer) {
+    // Single-token decode (CUDA-graph-safe): evaluate prompt-latched gate on residual stream BEFORE steering gate_layer.
+    if (target_site == kCvecSiteResidual && gridDim.y == 1 && cfg->has_gate != 0 &&
+        cfg->gate_latched == 0 && (int) layer == cfg->gate_layer) {
         if (write) __syncthreads();
         const float g_eval = eval_gate_scalar(r, gate_vec, cfg, n, hc, smem);
         if (threadIdx.x == 0) {
@@ -325,6 +327,8 @@ __global__ void cvec_v5_kernel(float* __restrict__ R,
         }
         __syncthreads();
     }
+
+    if (cfg->hook_site != target_site) return;
 
     const float gate_scale = cfg->has_gate != 0 ? cfg->gate_scale : 1.0f;
     if (gate_scale == 0.0f) return;
@@ -641,6 +645,7 @@ bool cvec_reserve_serve(int64_t n_layers, int64_t n_embd, int64_t hc, int max_ra
     g_cvec.mode           = 0;
     g_cvec.clamp          = kCvecClampNone;
     g_cvec.stream_conv    = kCvecStreamPerStream;
+    g_cvec.hook_site      = kCvecSiteResidual;
     g_cvec.rank           = 0;
     g_cvec.max_rank       = max_rank;
     g_cvec.first          = 1;
@@ -757,6 +762,7 @@ bool cvec_upload_v5(const CvecV5Payload& p, std::string& err) {
     g_cfg_host.mode           = p.mode;
     g_cfg_host.clamp          = p.clamp;
     g_cfg_host.stream_conv    = p.stream_conv;
+    g_cfg_host.hook_site      = p.hook_site;
     g_cfg_host.rank           = p.rank;
     g_cfg_host.preserve_norm  = p.preserve_norm;
     g_cfg_host.apply_scope    = p.apply_scope;
@@ -778,6 +784,7 @@ bool cvec_upload_v5(const CvecV5Payload& p, std::string& err) {
     g_cvec.mode          = p.mode;
     g_cvec.clamp         = p.clamp;
     g_cvec.stream_conv   = p.stream_conv;
+    g_cvec.hook_site     = p.hook_site;
     g_cvec.rank          = p.rank;
     g_cvec.max_rank      = max_rank;
     g_cvec.preserve_norm = p.preserve_norm;
@@ -821,6 +828,7 @@ void cvec_clear() {
     g_on_host = false;
     g_cfg_host = CvecConfig{};
     g_cvec.rank              = 0;
+    g_cvec.hook_site         = kCvecSiteResidual;
     g_cvec.preserve_norm     = 0;
     g_cvec.apply_scope       = kCvecScopeAll;
     g_cvec.has_probe         = false;
@@ -930,9 +938,27 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     cvec_v5_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
         R, t.dir, t.probe, t.s, t.bias, t.tau, t.knee, t.gate_vec, t.mod_vec, t.mod_bias, t.has_mod,
         t.cfg, layer, g_cvec.max_rank, (int) g_cvec.width_stride, (int) g_cvec.n_embd, (int) g_cvec.hc,
-        r_ld, bo, bo_ld, inj, inj_ld, write ? 1 : 0, is_prefill ? 1 : 0, pos0);
+        r_ld, bo, bo_ld, inj, inj_ld, write ? 1 : 0, is_prefill ? 1 : 0, pos0, kCvecSiteResidual);
     if (cudaPeekAtLastError() != cudaSuccess) {
         throw std::runtime_error("cvec_apply: launch failed");
+    }
+}
+
+void cvec_apply_site(float* bo, int64_t layer, int target_site, int64_t T, int64_t bo_ld, void* stream,
+                     bool is_prefill, int64_t pos0) {
+    if (!g_cvec.loaded() || T < 1) return;
+    if (target_site != kCvecSiteAttnOut && target_site != kCvecSiteFfnOut) return;
+    const DevTables& t = g_dev[cur_device()];
+    if (t.dir == nullptr || t.cfg == nullptr) {
+        throw std::runtime_error("cvec_apply_site: the control vector is not on this device (cvec_replicate)");
+    }
+    const dim3 grid(1u, (unsigned) T);
+    cvec_v5_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
+        bo, t.dir, t.probe, t.s, t.bias, t.tau, t.knee, t.gate_vec, t.mod_vec, t.mod_bias, t.has_mod,
+        t.cfg, layer, g_cvec.max_rank, (int) g_cvec.width_stride, (int) g_cvec.n_embd, 1,
+        bo_ld, nullptr, 0, nullptr, 0, 0, is_prefill ? 1 : 0, pos0, target_site);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        throw std::runtime_error("cvec_apply_site: launch failed");
     }
 }
 

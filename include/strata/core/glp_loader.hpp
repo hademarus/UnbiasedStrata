@@ -346,15 +346,15 @@ inline bool load_glp_file(const std::string& path,
         }
 
         const std::string hook_point = mv_hp ? mv_hp->s : std::string("residual_stream_post_layer");
-        if (hook_point != "residual_stream_post_layer" &&
-            hook_point != "ffn_out_pre_residual" &&
-            hook_point != "attn_out_pre_residual" &&
-            hook_point != "hc_fold_pre_engram") {
-            err = path + ": unrecognized glp.hook_point '" + hook_point + "'";
-            return false;
-        }
-        if (mode == 0 && hook_point != "residual_stream_post_layer") {
-            err = path + ": glp.hook_point='" + hook_point + "' is not supported for post-layer project mode";
+        int hook_site = strata::kernels::kCvecSiteResidual;
+        if (hook_point == "residual_stream_post_layer") {
+            hook_site = strata::kernels::kCvecSiteResidual;
+        } else if (hook_point == "attn_out_pre_residual") {
+            hook_site = strata::kernels::kCvecSiteAttnOut;
+        } else if (hook_point == "ffn_out_pre_residual") {
+            hook_site = strata::kernels::kCvecSiteFfnOut;
+        } else {
+            err = path + ": unsupported glp.hook_point '" + hook_point + "'";
             return false;
         }
 
@@ -483,6 +483,11 @@ inline bool load_glp_file(const std::string& path,
             }
         }
 
+        if (hook_site != strata::kernels::kCvecSiteResidual && stream_conv == strata::kernels::kCvecStreamConcat) {
+            err = path + ": glp.stream_convention='concat' is invalid for single-stream hook_point '" + hook_point + "'";
+            return false;
+        }
+
         const uint64_t expected_width = (stream_conv == strata::kernels::kCvecStreamConcat)
                                             ? (uint64_t) (g.hc * g.n_embd)
                                             : (uint64_t) g.n_embd;
@@ -503,10 +508,6 @@ inline bool load_glp_file(const std::string& path,
         // Verify contiguous 0..rank-1 per layer and collect unique layers
         std::set<int> layers;
         for (const auto& [key, _] : dirs) {
-            if (key.first == 0 && hook_point != "residual_stream_post_layer") {
-                err = path + ": direction.0 is invalid outside residual_stream_post_layer";
-                return false;
-            }
             if (key.first < 0 || key.first >= g.n_layers) {
                 err = path + ": direction." + std::to_string(key.first) + " exceeds model n_layers (" +
                       std::to_string((long long) g.n_layers) + ")";
@@ -862,6 +863,7 @@ inline bool load_glp_file(const std::string& path,
         out.mode          = mode;
         out.clamp         = clamp;
         out.stream_conv   = stream_conv;
+        out.hook_site     = hook_site;
         out.rank          = rank;
         out.preserve_norm = preserve_norm;
         out.apply_scope   = apply_scope;
@@ -1043,6 +1045,7 @@ inline bool load_glp_file(const std::string& path,
         b.i64("mode", mode);
         b.i64("clamp", clamp);
         b.i64("stream_conv", stream_conv);
+        b.i64("hook_site", hook_site);
         b.i64("rank", rank);
         b.i64("preserve_norm", preserve_norm);
         b.i64("apply_scope", apply_scope);
@@ -1071,6 +1074,8 @@ inline bool load_glp_file(const std::string& path,
         summary = std::string(mode == 0 ? "project" : "add") +
                   ":" + (clamp == strata::kernels::kCvecClampRelu ? "relu" : "none") +
                   ":" + kScNames[stream_conv] +
+                  (hook_site == strata::kernels::kCvecSiteAttnOut ? ":attn_out" :
+                   (hook_site == strata::kernels::kCvecSiteFfnOut ? ":ffn_out" : "")) +
                   (has_probes ? ":oblique" : "") +
                   (preserve_norm ? ":pn" : "") +
                   (apply_scope == strata::kernels::kCvecScopeDecodeOnly ? ":decode_only" : "") +

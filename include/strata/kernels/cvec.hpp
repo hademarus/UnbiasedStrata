@@ -42,11 +42,18 @@ enum CvecApplyScope : int {
     kCvecScopeDecodeOnly = 1,
 };
 
+enum CvecHookSite : int {
+    kCvecSiteResidual = 0, ///< residual_stream_post_layer
+    kCvecSiteAttnOut  = 1, ///< attn_out_pre_residual
+    kCvecSiteFfnOut   = 2, ///< ffn_out_pre_residual
+};
+
 struct CvecConfig {
     int on             = 0;                   ///< 0 = bypass (stock), 1 = active
     int mode           = 0;                   ///< 0 = project, 1 = add
     int clamp          = kCvecClampNone;      ///< 0 = none, 1 = relu
     int stream_conv    = kCvecStreamPerStream;///< 0 = single, 1 = mean, 2 = per_stream, 3 = concat
+    int hook_site      = kCvecSiteResidual;   ///< 0 = residual, 1 = attn_out_pre_residual, 2 = ffn_out_pre_residual
     int rank           = 0;                   ///< active rank (1..max_rank)
     int preserve_norm  = 0;                   ///< 0 = off, 1 = restore pre-projection L2 norm
     int apply_scope    = kCvecScopeAll;       ///< 0 = all tokens, 1 = decode_only (pos >= steer_from_pos)
@@ -70,6 +77,7 @@ struct CvecV5Payload {
     int mode          = 0;
     int clamp         = kCvecClampNone;
     int stream_conv   = kCvecStreamPerStream;
+    int hook_site     = kCvecSiteResidual;
     int rank          = 1;
     int preserve_norm = 0;
     int apply_scope   = kCvecScopeAll;
@@ -108,6 +116,7 @@ struct Cvec {
     int mode           = 0;       ///< 0 = project, 1 = add
     int clamp          = kCvecClampNone;
     int stream_conv    = kCvecStreamPerStream;
+    int hook_site      = kCvecSiteResidual;
     int rank           = 0;
     int max_rank       = 1;
     int preserve_norm  = 0;
@@ -127,17 +136,20 @@ struct Cvec {
     bool has_mod         = false;
     bool loaded() const { return dir != nullptr; }
     bool active() const { return loaded() && rank > 0; }
-    /// Layer l's FFN write is followed by the vector kernel. Decided before graph capture and never
+    /// Layer l's hook site is followed by the vector kernel. Decided before graph capture and never
     /// changed afterward (in serve mode, covers all layers 0..n_layers-1 so graphs stay valid across swaps).
-    bool covers(int64_t l) const {
-        if (!loaded()) return false;
-        if (has_gate && l == gate_layer) return true;
+    bool covers_site(int64_t l, int site) const {
+        if (!loaded() || l < 0 || l >= n_layers) return false;
+        if (serve_reserved) return true;
+        if (site == kCvecSiteResidual && has_gate && l == gate_layer) return true;
+        if (hook_site != site) return false;
         return l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l];
     }
+    bool covers(int64_t l) const { return covers_site(l, kCvecSiteResidual); }
     /// True only for simple legacy rank-1 per-stream symmetric/additive vectors that can use gr_write_cvec_norm_rs.
     bool is_simple_fuseable() const {
-        return loaded() && !serve_reserved && rank == 1 && clamp == kCvecClampNone &&
-               stream_conv == kCvecStreamPerStream && !has_probe && !has_bias &&
+        return loaded() && !serve_reserved && hook_site == kCvecSiteResidual && rank == 1 &&
+               clamp == kCvecClampNone && stream_conv == kCvecStreamPerStream && !has_probe && !has_bias &&
                !has_knee && !has_gate && !has_mod &&
                preserve_norm == 0 && apply_scope == kCvecScopeAll && width_stride == n_embd;
     }
@@ -184,5 +196,10 @@ bool cvec_tables(const float** dir, const float** s, const int** on);
 /// and GLP v6 evaluates `gate.<L_g>` before steering when `pos0 <= gate_eval_pos < pos0 + T`.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream, bool is_prefill = false, int64_t pos0 = -1);
+
+/// Apply layer `layer`'s control vector on single-stream pre-residual sublayer output `bo` [T, n_embd]
+/// when `cfg->hook_site == target_site` (`kCvecSiteAttnOut` or `kCvecSiteFfnOut`).
+void cvec_apply_site(float* bo, int64_t layer, int target_site, int64_t T, int64_t bo_ld, void* stream,
+                     bool is_prefill = false, int64_t pos0 = -1);
 
 }  // namespace strata::kernels

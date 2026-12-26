@@ -11560,14 +11560,27 @@ int main(int argc, char** argv) {
                             };
                             if (is_acts) {
                                 std::istringstream iss(head_s);
-                                int cvec_flag = 0;
+                                std::string cvec_arg;
                                 std::string layers_s, pos_s, out_path;
-                                iss >> cvec_flag >> layers_s >> pos_s;
+                                iss >> cvec_arg >> layers_s >> pos_s;
+                                int cvec_flag = 0;
+                                int site_id = 0; // 0=residual_stream_post_layer, 1=attn_out, 2=ffn_out, 3=router_logits
+                                {
+                                    const size_t colon = cvec_arg.find(':');
+                                    if (colon != std::string::npos) {
+                                        cvec_flag = std::atoi(cvec_arg.substr(0, colon).c_str());
+                                        site_id = std::atoi(cvec_arg.substr(colon + 1).c_str());
+                                    } else {
+                                        cvec_flag = std::atoi(cvec_arg.c_str());
+                                    }
+                                }
                                 std::getline(iss, out_path);
                                 out_path = strata::core::glp_detail::trim(out_path);
                                 std::vector<int32_t> req_layers, req_pos;
                                 if (out_path.empty()) {
                                     ierr = "INSPECT_ACTS: missing out_path";
+                                } else if (site_id < 0 || site_id > 3) {
+                                    ierr = "INSPECT_ACTS: unsupported site_id " + std::to_string(site_id);
                                 } else if (!kvg_ensure(seq_n + 64, adapt_quiesce)) {
                                     ierr = "INSPECT_ACTS: elastic K/V grow failed";
                                 } else if (strata::core::resolve_layers(layers_s, g.n_layers, req_layers, ierr) &&
@@ -11586,6 +11599,9 @@ int main(int argc, char** argv) {
                                             if (released) return;
                                             released = true;
                                             sp_ref.on_layer_post = nullptr;
+                                            sp_ref.on_attn_out = nullptr;
+                                            sp_ref.on_ffn_out = nullptr;
+                                            sp_ref.on_router_logits = nullptr;
                                             sp_ref.on_chunk = std::move(saved_ref);
                                             restore_ref();
                                             refill_ref(rerr_ref);
@@ -11607,34 +11623,42 @@ int main(int argc, char** argv) {
                                     live_ok = false;
                                     checks.clear();
 
-                                    const size_t D = (size_t) g.hc * (size_t) g.n_embd;
+                                    const uint32_t out_hc = (site_id == 0) ? (uint32_t) g.hc : 1u;
+                                    const uint32_t out_dim = (site_id == 3) ? (uint32_t) g.n_expert : (uint32_t) g.n_embd;
+                                    const size_t D = (size_t) out_hc * (size_t) out_dim;
                                     std::vector<int32_t> layer_slot((size_t) g.n_layers, -1);
                                     for (size_t li = 0; li < req_layers.size(); ++li) layer_slot[(size_t) req_layers[li]] = (int32_t) li;
                                     std::vector<float> buf(req_layers.size() * req_pos.size() * D, 0.0f);
 
-                                    sp.on_chunk = nullptr;
-                                    sp.on_layer_post = [&](int64_t l, const float* R_rows, int64_t T, int64_t p0, void* cs) {
+                                    auto capture_cb = [&](int64_t l, const float* rows, int64_t T, int64_t p0, void* cs) {
                                         if (l < 0 || l >= g.n_layers) return;
                                         const int32_t ls = layer_slot[(size_t) l];
                                         if (ls < 0) return;
                                         for (size_t pi = 0; pi < req_pos.size(); ++pi) {
                                             const int64_t p = req_pos[pi];
                                             if (p < p0 || p >= p0 + T) continue;
-                                            const float* src = R_rows + (size_t) (p - p0) * D;
+                                            const float* src = rows + (size_t) (p - p0) * D;
                                             float* dst = buf.data() + ((size_t) ls * req_pos.size() + pi) * D;
                                             cudaMemcpyAsync(dst, src, D * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) cs);
                                         }
                                     };
+
+                                    sp.on_chunk = nullptr;
+                                    if (site_id == 0) sp.on_layer_post = capture_cb;
+                                    else if (site_id == 1) sp.on_attn_out = capture_cb;
+                                    else if (site_id == 2) sp.on_ffn_out = capture_cb;
+                                    else sp.on_router_logits = capture_cb;
+
                                     const bool ok = sp.run(ids.data(), seq_n, 0, ierr);
                                     cudaStreamSynchronize(main_stream);
                                     guard.release();
                                     if (!rerr.empty() && ierr.empty()) ierr = rerr;
 
                                     if (ok && ierr.empty() && strata::core::write_sact_file(
-                                                  out_path, req_layers, req_pos, (uint32_t) g.hc, (uint32_t) g.n_embd, buf, ierr)) {
-                                        std::printf("INSPECT OK %zu %zu %lld %lld\n",
+                                                  out_path, req_layers, req_pos, out_hc, out_dim, buf, ierr)) {
+                                        std::printf("INSPECT OK %zu %zu %u %u\n",
                                                     req_layers.size(), req_pos.size(),
-                                                    (long long) g.hc, (long long) g.n_embd);
+                                                    out_hc, out_dim);
                                     }
                                 }
                             } else {

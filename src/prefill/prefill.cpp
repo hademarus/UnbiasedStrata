@@ -3287,6 +3287,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (on_router_logits) on_router_logits(l, m.logits, T, p0, m.cs);
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
@@ -4502,6 +4503,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (long long) T);
                         }
                     }
+                }
+                // ---- optional pre-residual sublayer control-vector hooks & capture (m.bo [T, N])
+                if (half == 0) {
+                    if (strata::kernels::cvec().covers_site(l, strata::kernels::kCvecSiteAttnOut))
+                        strata::kernels::cvec_apply_site(m.bo, l, strata::kernels::kCvecSiteAttnOut, T, N, m.cs, /*is_prefill*/ true, p0);
+                    if (on_attn_out)
+                        on_attn_out(l, m.bo, T, p0, m.cs);
+                } else {
+                    if (strata::kernels::cvec().covers_site(l, strata::kernels::kCvecSiteFfnOut))
+                        strata::kernels::cvec_apply_site(m.bo, l, strata::kernels::kCvecSiteFfnOut, T, N, m.cs, /*is_prefill*/ true, p0);
+                    if (on_ffn_out)
+                        on_ffn_out(l, m.bo, T, p0, m.cs);
                 }
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a

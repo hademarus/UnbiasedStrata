@@ -183,6 +183,11 @@ public:
     /// right after layer `layer`'s FFN write and any control vector). Used by diagnostic activation inspection.
     std::function<void(int64_t layer, const float* R_rows, int64_t T, int64_t pos0, void* stream)> on_layer_post;
 
+    /// Optional per-layer pre-residual sublayer & MoE router-logit callbacks (device `[T, n_embd]` or `[T, n_expert]`).
+    std::function<void(int64_t layer, const float* bo_rows, int64_t T, int64_t pos0, void* stream)> on_attn_out;
+    std::function<void(int64_t layer, const float* bo_rows, int64_t T, int64_t pos0, void* stream)> on_ffn_out;
+    std::function<void(int64_t layer, const float* logits_rows, int64_t T, int64_t pos0, void* stream)> on_router_logits;
+
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
